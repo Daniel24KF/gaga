@@ -1,6 +1,9 @@
 name: Phase 2 - Reconstruct Unity Project from Drive
 
 on:
+  push:
+    paths:
+      - ".github/workflows/phase2-reconstruct.yml"
   workflow_dispatch:
     inputs:
       skip_assetripper:
