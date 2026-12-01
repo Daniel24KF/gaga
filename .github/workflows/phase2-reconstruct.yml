@@ -82,9 +82,9 @@ jobs:
         if: ${{ !inputs.skip_assetripper }}
         run: |
           mkdir -p /tmp/AssetRipper
-          AR_URL=$(curl -s https://api.github.com/repos/AssetRipper/AssetRipper/releases/latest | python3 -c "import sys,json; rel=json.load(sys.stdin); print(next(a['browser_download_url'] for a in rel['assets'] if 'linux_x64' in a['name'].lower() and a['name'].endswith('.zip')))")
-          curl -sSL "$AR_URL" -o /tmp/assetripper.zip
-          unzip -q -o /tmp/assetripper.zip -d /tmp/AssetRipper
+          AR_URL=$(curl -s https://api.github.com/repos/AssetRipper/AssetRipper/releases/latest | python3 -c "import sys,json; rel=json.load(sys.stdin); print(next(a['browser_download_url'] for a in rel['assets'] if 'linux_x64' in a['name'].lower() and a['name'].endswith('.tar.xz')))")
+          curl -sSL "$AR_URL" -o /tmp/assetripper.tar.xz
+          tar -xf /tmp/assetripper.tar.xz -C /tmp/AssetRipper
           AR_BIN=$(find /tmp/AssetRipper -type f -name "AssetRipper*" ! -name "*.dll" ! -name "*.so" ! -name "*.json" | head -n 1)
           chmod +x "$AR_BIN"
           echo "AR_BIN=$AR_BIN" >> "$GITHUB_ENV"
