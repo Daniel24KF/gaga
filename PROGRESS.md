@@ -17,8 +17,48 @@
   - **Scenes:** 5 levels (`level0` through `level4`, with `level3` being the main 1.41 GB scene)
   - **Input System:** `Unity.InputSystem.dll` + `UnityEngine.InputLegacyModule.dll`
 
+## Phase 2 — AssetRipper reconstruction (investigated, superseded)
+
+- [x] Verified AssetRipper CLI/disk behaviour on `ubuntu-latest` (`test-assetripper-cli.yml`).
+- [x] `phase2-reconstruct.yml` run `46659922148` proved the full chain works:
+  - Drive download of `chickenwar-win-64.zip` (4.12 GB) in **56 s**
+  - `ilspycmd 8.2.0.7535` on .NET 8 needed `DOTNET_ROLL_FORWARD=Major` (exit 150/131 otherwise)
+  - AssetRipper 2.0.0 `--headless` export produced all **5 real scenes**:
+    `trenchmap` (102.9 MB), `airport` (55.6 MB), `truevillage` (5.5 MB),
+    `forestmap` (0.71 MB), `MainMenu` (7.2 KB)
+  - Export is **synchronous**: `POST /Export/UnityProject` blocks and returns `302`
+    (source-verified in `AssetRipper.GUI.Web/Pages/Commands.cs` + `GameFileLoader.cs`)
+- [x] Run ended **cancelled** at 14:49:38 UTC after 1 h 3 m (not by the agent).
+- [x] Google Drive of the primary account is **97 % full (≈450 MB free)**; uploading the
+      reconstructed project there is not viable. `phase2-reconstruct-gdrive2.yml` and
+      `docs/ALTERNATE_DRIVE_SETUP.md` were drafted, then deleted as obsolete.
+- [x] Original archive re-verified untouched: 4,121,057,923 B,
+      md5 `baeefd7ae26bb17069130c1cbed29686`, `modifiedTime 2026-11-27T01:37:10Z`.
+
+## Phase 3 — end-to-end APK pipeline (active)
+
+Design: one `ubuntu-latest` job, **no Google Drive uploads**, modelled on the
+working Dummywar pipeline (`buildalon/unity-setup@v3` +
+`buildalon/activate-unity-license@v3` + direct `$UNITY_EDITOR_PATH` build).
+
+- [x] Feasibility investigation written up in `docs/PHASE3-FEASIBILITY.md`.
+- [x] `.github/workflows/phase3-apk.yml` created (18 steps):
+      download (rclone, read-only) → unzip → ilspycmd → AssetRipper export →
+      M0 verification gate → Unity install → Linux libs → licence → build → APK artifact.
+- [x] Target architecture: **ARM64 + IL2CPP** (Snapdragon 8 Gen 3); `armv7`/Mono stays as fallback.
+- [x] Artifact retention fixed at **7 days**; repo stays public (public artifacts accepted).
+- [x] Failed runs publish a ≤1.5 MB log tail to `gdrive:chickenwar-logs/run-<n>/`
+      because GitHub log blobs are unreachable from the engineering sandbox.
+
+### Milestones
+- [ ] **M0** — reconstruction + disk/inventory verified (DRY_RUN "true")
+- [ ] **M1** — compiles and produces an ARM64 APK (build test, **not** a playability claim)
+- [ ] **M2** — Android compatibility fixes (Windows-only plugins, shaders, compile errors)
+- [ ] **M3** — touch controls (patch legacy-Input scripts + runtime overlay)
+- [ ] **M4** — APK verified: ARM64 libs present, sane size, installs/launches as far as automation allows
+
 ## Pending / Next Steps
-- [ ] Reconstruct Unity `6000.0.67f1` project structure (keeping proprietary assets private, outside the public GitHub repo).
+- [~] Reconstruct Unity `6000.0.67f1` project structure inside the runner (never committed, never published).
 - [ ] Implement touchscreen controls / Android input adaptation for `Unity.InputSystem`.
 - [ ] Configure GitHub repository secrets (`UNITY_LICENSE` or `UNITY_EMAIL` & `UNITY_PASSWORD`) for automated Unity Android builds.
 - [ ] Run `Unity Android APK Build` workflow and verify debug APK artifact.

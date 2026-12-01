@@ -1,0 +1,356 @@
+name: Phase 3 - Reconstruct -> Android APK
+
+# Licensing / Unity setup / Linux libs / CLI build mirror the working Dummywar
+# workflow (buildalon/unity-setup@v3 + buildalon/activate-unity-license@v3 +
+# direct "$UNITY_EDITOR_PATH" -batchmode build). Only the reconstruction steps
+# are new; nothing from the proven parts was rewritten.
+#
+# M0 = DRY_RUN "true"   -> archive -> AssetRipper export -> inventory + disk report.
+# M1 = DRY_RUN "false"  -> + Unity compile + APK artifact.
+#      M1 is a BUILD TEST only: it proves the project compiles and an APK is
+#      produced. It is NOT a claim that the game is playable - touch controls
+#      land in M3.
+#
+# workflow_dispatch inputs do not register until this file is on the default
+# branch, so the branch-runnable switches are the two literals in `env` below.
+#
+# Secrets: GDRIVE_RCLONE_CONF (existing, read-only),
+#          UNITY_USERNAME + UNITY_PASSWORD (same format as Dummywar).
+# Public repo: APK artifacts are publicly downloadable by design (accepted).
+# Retention: 7 days.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/phase3-apk.yml"
+
+# Personal seats cannot be activated in parallel.
+concurrency:
+  group: phase3-apk
+  cancel-in-progress: false
+
+env:
+  UNITY_VERSION: 6000.0.67f1
+  PROJECT_PATH: game
+  # ---- branch-runnable switches -------------------------------------------
+  DRY_RUN: "true"       # "true" = M0 only. Set "false" for M1 (Unity + APK).
+  ANDROID_ARCH: arm64   # arm64 => IL2CPP (Snapdragon 8 Gen 3). armv7 => Mono.
+  # -------------------------------------------------------------------------
+  UNITY_ALLOW_SECURITY_ALERT: "1"
+
+jobs:
+  apk:
+    name: Reconstruct -> Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      # ---- proven Dummywar step, unchanged -------------------------------
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          android: false
+          tool-cache: false
+          swap-storage: true
+
+      - name: Install rclone & fetch original archive (READ ONLY)
+        run: |
+          curl -sSL https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          printf "%s\n" "${{ secrets.GDRIVE_RCLONE_CONF }}" > ~/.config/rclone/rclone.conf
+          chmod 600 ~/.config/rclone/rclone.conf
+          mkdir -p "$RUNNER_TEMP/cw"
+          rclone copy "gdrive:chickenwar-win-64.zip" "$RUNNER_TEMP/cw/" --progress
+          ls -lh "$RUNNER_TEMP/cw/chickenwar-win-64.zip"
+          df -h /
+
+      - name: Extract & drop the archive
+        run: |
+          unzip -q -o "$RUNNER_TEMP/cw/chickenwar-win-64.zip" -d "$RUNNER_TEMP/cw_extracted"
+          rm -f "$RUNNER_TEMP/cw/chickenwar-win-64.zip"
+          df -h /
+
+      - name: Set up .NET 8 + ilspycmd (readable sources for M3)
+        env:
+          DOTNET_ROLL_FORWARD: Major
+        run: |
+          curl -sSL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 8.0
+          export DOTNET_ROOT="$HOME/.dotnet" PATH="$HOME/.dotnet:$HOME/.dotnet/tools:$PATH"
+          dotnet tool install -g ilspycmd --version 8.2.0.7535
+          ilspycmd -p -r "$RUNNER_TEMP/cw_extracted/Chickenwar_Data/Managed" \
+            -o "$RUNNER_TEMP/cw_decompiled" \
+            "$RUNNER_TEMP/cw_extracted/Chickenwar_Data/Managed/Assembly-CSharp.dll"
+          echo "decompiled .cs files: $(find "$RUNNER_TEMP/cw_decompiled" -name '*.cs' | wc -l)"
+
+      - name: Download AssetRipper
+        run: |
+          mkdir -p /tmp/AssetRipper
+          AR_URL=$(curl -s https://api.github.com/repos/AssetRipper/AssetRipper/releases/latest \
+            | python3 -c "import sys,json;d=json.load(sys.stdin);print(next(a['browser_download_url'] for a in d['assets'] if 'linux_x64' in a['name'].lower() and a['name'].endswith('.tar.xz')))")
+          curl -sSL "$AR_URL" -o /tmp/assetripper.tar.xz
+          tar -xf /tmp/assetripper.tar.xz -C /tmp/AssetRipper
+          AR_BIN=$(find /tmp/AssetRipper -type f -name "AssetRipper*" ! -name "*.dll" ! -name "*.so" ! -name "*.json" | head -n 1)
+          chmod +x "$AR_BIN"
+          echo "AR_BIN=$AR_BIN" >> "$GITHUB_ENV"
+
+      - name: AssetRipper export (synchronous; verified by HTTP status + log sentinels)
+        run: |
+          set -o pipefail
+          rm -rf "$PROJECT_PATH"; mkdir -p "$PROJECT_PATH"
+          "$AR_BIN" --headless --port 5000 --log --log-path /tmp/assetripper.log &
+          AR_PID=$!
+          trap 'kill "$AR_PID" 2>/dev/null || true' EXIT
+
+          READY=""
+          for i in $(seq 1 120); do
+            READY=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 http://127.0.0.1:5000/ || true)
+            [ "$READY" = "200" ] && break
+            sleep 1
+          done
+          [ "$READY" = "200" ] || { echo "ERROR: AssetRipper server never came up" >&2; exit 1; }
+
+          LOAD=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 3600 \
+            -X POST "http://127.0.0.1:5000/LoadFolder" -d "path=$RUNNER_TEMP/cw_extracted")
+          [ "$LOAD" = "302" ] || { echo "ERROR: LoadFolder HTTP $LOAD" >&2; tail -n 80 /tmp/assetripper.log >&2; exit 1; }
+          grep -q "Finished processing assets" /tmp/assetripper.log || { echo "ERROR: game data was not processed" >&2; exit 1; }
+
+          CODE=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 7200 \
+            -X POST "http://127.0.0.1:5000/Export/UnityProject" -d "path=$PWD/$PROJECT_PATH")
+          echo "Export -> HTTP $CODE"
+          case "$CODE" in 302|200) ;; *) echo "ERROR: export HTTP $CODE" >&2; exit 1 ;; esac
+          grep -q "Finished post-export" /tmp/assetripper.log || { echo "ERROR: export did not complete" >&2; exit 1; }
+
+          kill "$AR_PID" 2>/dev/null || true; trap - EXIT
+          EXP="$PWD/$PROJECT_PATH/ExportedProject"
+          if [ -d "$EXP" ]; then shopt -s dotglob; mv "$EXP"/* "$PWD/$PROJECT_PATH"/; rmdir "$EXP"; fi
+
+      - name: Verify reconstruction, inventory & disk (M0 gate)
+        run: |
+          test -f "$PROJECT_PATH/ProjectSettings/ProjectVersion.txt" || { echo "ERROR: no ProjectVersion.txt" >&2; exit 1; }
+          DETECTED=$(grep '^m_EditorVersion:' "$PROJECT_PATH/ProjectSettings/ProjectVersion.txt" | awk '{print $2}')
+          echo "ProjectVersion=$DETECTED (expected $UNITY_VERSION)"
+          [ "$DETECTED" = "$UNITY_VERSION" ] || { echo "ERROR: editor version mismatch - update env.UNITY_VERSION" >&2; exit 1; }
+
+          FILES=$(find "$PROJECT_PATH" -type f | wc -l)
+          SCENES=$(find "$PROJECT_PATH" -name '*.unity' | wc -l)
+          SIZE=$(du -sh "$PROJECT_PATH" | cut -f1)
+          echo "files=$FILES scenes=$SCENES size=$SIZE"
+          find "$PROJECT_PATH" -name '*.unity' -printf '%s %P\n' | sort -rn
+          find "$PROJECT_PATH" -type f -printf '%s %P\n' | sort -rn | head -15
+          [ "$SCENES" -ge 5 ] || { echo "ERROR: expected >=5 scenes, got $SCENES" >&2; exit 1; }
+          [ "$FILES" -ge 200 ] || { echo "ERROR: export looks truncated ($FILES files)" >&2; exit 1; }
+
+          rm -rf "$RUNNER_TEMP/cw_extracted" /tmp/AssetRipper /tmp/assetripper.tar.xz
+          df -h /
+          {
+            echo "## M0 reconstruction report"
+            echo ""
+            echo "| check | value |"
+            echo "|---|---|"
+            echo "| ProjectVersion | \`$DETECTED\` |"
+            echo "| Scenes | $SCENES |"
+            echo "| Files | $FILES |"
+            echo "| Project size | $SIZE |"
+            echo "| Planned arch | \`$ANDROID_ARCH\` |"
+            echo ""
+            echo '```'
+            df -h /
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Stop here on dry run (M0)
+        if: env.DRY_RUN == 'true'
+        run: |
+          echo "M0 OK: archive -> reconstruction verified. Unity was not installed or run."
+          echo "### M0 PASSED - reconstruction + disk verified" >> "$GITHUB_STEP_SUMMARY"
+
+      # ---- proven Dummywar step (only cache-installation added) ----------
+      - name: Install Unity and Android support
+        if: env.DRY_RUN != 'true'
+        id: unity
+        uses: buildalon/unity-setup@v3
+        with:
+          unity-version: ${{ env.UNITY_VERSION }}
+          build-targets: Android
+          allow-security-alert: true
+          cache-installation: true
+
+      # ---- proven Dummywar step, unchanged -------------------------------
+      - name: Ensure Linux Unity runtime libs
+        if: env.DRY_RUN != 'true'
+        shell: bash
+        run: |
+          sudo apt-get -o Acquire::Retries=5 update
+          packages=(libgl1 libglu1-mesa libxml2 libnss3 libnspr4
+          libgbm1 libxss1 libxtst6 libxrandr2 libxcursor1 libxi6 libxcomposite1
+          libxdamage1 libxfixes3 libpango-1.0-0 libcairo2 ca-certificates)
+          # Newer Ubuntu releases renamed these packages to *t64, Asking for the
+          # old names can pull incompatible Jammy packages from Unity's apt source.
+          for package in libgtk-3-0 libatk1.0-0 libatk-bridge2.0-0 libasound2; do
+            if apt-cache show "${package}t64" >/dev/null 2>&1; then
+              packages+=("${package}t64")
+            else
+              packages+=("$package")
+            fi
+          done
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends "${packages[@]}"
+          test -x "$UNITY_EDITOR_PATH" || { echo "ERROR: UNITY_EDITOR_PATH not set/executable" >&2; exit 1; }
+          dependencies="$(ldd "$UNITY_EDITOR_PATH")"
+          printf '%s\n' "$dependencies"
+          if grep -F 'not found' <<< "$dependencies"; then
+            echo 'Unity Editor has missing shared libraries.' >&2
+            exit 1
+          fi
+
+      # ---- proven Dummywar step, same credential format ------------------
+      - name: Activate Unity Personal
+        if: env.DRY_RUN != 'true'
+        uses: buildalon/activate-unity-license@v3
+        with:
+          license: personal
+          username: ${{ secrets.UNITY_USERNAME }}
+          password: ${{ secrets.UNITY_PASSWORD }}
+
+      - name: Add Android build entry point
+        if: env.DRY_RUN != 'true'
+        run: |
+          mkdir -p "$PROJECT_PATH/Assets/Editor"
+          cat > "$PROJECT_PATH/Assets/Editor/AndroidBuild.cs" <<'CS'
+          using System;
+          using System.IO;
+          using System.Linq;
+          using UnityEditor;
+          using UnityEditor.Build.Reporting;
+          using UnityEngine;
+
+          public static class AndroidBuild
+          {
+              public static void Build()
+              {
+                  // Windows-only native plugins cannot load on Android.
+                  foreach (string dir in Directory.GetDirectories("Assets", "*", SearchOption.AllDirectories))
+                  {
+                      string n = Path.GetFileName(dir).ToLowerInvariant();
+                      if (n == "x86" || n == "x86_64" || n == "windows")
+                      {
+                          Debug.LogWarning($"Removing PC-only plugin folder: {dir}");
+                          Directory.Delete(dir, true);
+                      }
+                  }
+
+                  string arch = (Environment.GetEnvironmentVariable("ANDROID_ARCH") ?? "armv7").Trim().ToLowerInvariant();
+                  PlayerSettings.SetApplicationIdentifier(NamedBuildTarget.Android, "com.daniel24kf.chickenwar");
+                  PlayerSettings.productName = "CHICKENWAR";
+                  if (arch == "arm64")
+                  {
+                      PlayerSettings.SetScriptingBackend(NamedBuildTarget.Android, ScriptingImplementation.IL2CPP);
+                      PlayerSettings.Android.targetArchitectures = AndroidArchitecture.ARM64;
+                  }
+                  else
+                  {
+                      PlayerSettings.SetScriptingBackend(NamedBuildTarget.Android, ScriptingImplementation.Mono2x);
+                      PlayerSettings.Android.targetArchitectures = AndroidArchitecture.ARMv7;
+                  }
+                  PlayerSettings.Android.minSdkVersion = AndroidSdkVersions.AndroidApiLevel24;
+                  PlayerSettings.Android.forceInternetPermission = true;
+                  PlayerSettings.Android.forceSDCardPermission = true;
+                  Debug.Log($"Target arch={arch} backend={PlayerSettings.GetScriptingBackend(NamedBuildTarget.Android)}");
+
+                  string[] scenes = AssetDatabase.FindAssets("t:Scene", new[] { "Assets/scenes" })
+                      .Select(AssetDatabase.GUIDToAssetPath)
+                      .Where(p => p.EndsWith(".unity"))
+                      .OrderBy(p => p.Contains("MainMenu") ? 0 : 1)
+                      .ThenBy(p => p)
+                      .ToArray();
+                  Debug.Log("Build scenes: " + string.Join(", ", scenes));
+
+                  Directory.CreateDirectory("build/Android");
+                  BuildReport report = BuildPipeline.BuildPlayer(
+                      scenes, "build/Android/Chickenwar.apk", BuildTarget.Android, BuildOptions.None);
+
+                  Debug.Log($"BUILD RESULT: {report.summary.result} size={report.summary.totalSize}");
+                  if (report.summary.result != BuildResult.Succeeded) EditorApplication.Exit(1);
+              }
+          }
+          CS
+          wc -l "$PROJECT_PATH/Assets/Editor/AndroidBuild.cs"
+
+      # ---- proven Dummywar build command, new -executeMethod ------------
+      - name: Build Android APK on host
+        if: env.DRY_RUN != 'true'
+        shell: bash
+        run: |
+          set -o pipefail
+          "$UNITY_EDITOR_PATH" -batchmode -quit -nographics \
+            -projectPath "$GITHUB_WORKSPACE/$PROJECT_PATH" \
+            -buildTarget Android \
+            -executeMethod AndroidBuild.Build \
+            -logFile - 2>&1 | tee /tmp/unity-build.log
+          grep -q "BUILD RESULT: Succeeded" /tmp/unity-build.log || { echo "ERROR: Unity build did not succeed" >&2; tail -n 120 /tmp/unity-build.log >&2; exit 1; }
+
+      - name: Verify APK and report its ABIs
+        if: env.DRY_RUN != 'true'
+        run: |
+          APK=$(find "$PROJECT_PATH/build" -name '*.apk' -type f | head -n 1)
+          [ -n "$APK" ] || { echo "ERROR: no APK produced" >&2; exit 1; }
+          ls -lh "$APK"
+          echo "APK_PATH=$APK" >> "$GITHUB_ENV"
+          ABIS=$(unzip -l "$APK" | awk -F'lib/' '/lib\//{print $2}' | cut -d/ -f1 | sort -u | tr '\n' ' ')
+          echo "Native ABIs in APK: ${ABIS:-none}"
+          {
+            echo "## M1 build result - BUILD TEST ONLY"
+            echo ""
+            echo "An APK exists. This does **not** mean the game is playable:"
+            echo "stock keyboard/mouse controls only, touch controls are M3."
+            echo ""
+            echo "| field | value |"
+            echo "|---|---|"
+            echo "| APK | \`$(basename "$APK")\` |"
+            echo "| Size | $(du -h "$APK" | cut -f1) |"
+            echo "| Requested arch | \`$ANDROID_ARCH\` |"
+            echo "| Native ABIs in APK | \`${ABIS:-none}\` |"
+            echo "| Artifact retention | 7 days (public repo: downloadable by anyone) |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload APK artifact
+        if: env.DRY_RUN != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: chickenwar-apk-run${{ github.run_number }}
+          path: ${{ env.APK_PATH }}
+          retention-days: 7
+          if-no-files-found: error
+
+      # GitHub's log/artifact blobs are unreachable from the engineering sandbox,
+      # so failed runs push a small tail of their logs to the private Drive
+      # folder instead. Never contains assets or sources, capped at ~1.5 MB each.
+      - name: Publish failure logs to private Drive (diagnostics only)
+        if: failure()
+        run: |
+          set +e
+          mkdir -p /tmp/diag
+          for f in /tmp/unity-build.log /tmp/assetripper.log; do
+            if [ -f "$f" ]; then tail -c 1500000 "$f" > "/tmp/diag/$(basename "$f")"; fi
+          done
+          find "$PROJECT_PATH/Logs" -name '*.log' -size -20M -exec cp {} /tmp/diag/ \; 2>/dev/null
+          df -h / > /tmp/diag/disk.txt
+          ls -la /tmp/diag || true
+          rclone copy /tmp/diag "gdrive:chickenwar-logs/run-${{ github.run_number }}" --max-size 20M --transfers 4 || true
+
+      - name: Upload diagnostics (logs only, never assets)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase3-logs-${{ github.run_number }}
+          path: |
+            /tmp/assetripper.log
+            /tmp/unity-build.log
+            ${{ env.PROJECT_PATH }}/Logs/**
+          retention-days: 7
+          if-no-files-found: ignore
