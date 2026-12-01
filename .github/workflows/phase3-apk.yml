@@ -34,7 +34,7 @@ env:
   UNITY_VERSION: 6000.0.67f1
   PROJECT_PATH: game
   # ---- branch-runnable switches -------------------------------------------
-  DRY_RUN: "true"       # "true" = M0 only. Set "false" for M1 (Unity + APK).
+  DRY_RUN: "false"      # "true" = M0 only. "false" = M1 (Unity + APK).
   ANDROID_ARCH: arm64   # arm64 => IL2CPP (Snapdragon 8 Gen 3). armv7 => Mono.
   # -------------------------------------------------------------------------
   UNITY_ALLOW_SECURITY_ALERT: "1"
@@ -50,6 +50,18 @@ jobs:
         uses: actions/checkout@v4
         with:
           lfs: true
+
+      - name: Verify Unity credentials (M1 only)
+        if: env.DRY_RUN != 'true'
+        env:
+          HAS_USER: ${{ secrets.UNITY_USERNAME != '' }}
+          HAS_PASS: ${{ secrets.UNITY_PASSWORD != '' }}
+        run: |
+          if [ "$HAS_USER" != "true" ] || [ "$HAS_PASS" != "true" ]; then
+            echo "::error title=Missing Unity secrets::UNITY_USERNAME and/or UNITY_PASSWORD are not set for this repository"
+            exit 1
+          fi
+          echo "::notice title=Unity credentials::present (username+password, same format as Dummywar)"
 
       # ---- proven Dummywar step, unchanged -------------------------------
       - name: Free disk space
@@ -187,6 +199,9 @@ jobs:
 
           rm -rf "$RUNNER_TEMP/cw_extracted" /tmp/AssetRipper /tmp/assetripper.tar.xz
           df -h /
+          FREE_KB=$(df -Pk / | awk 'NR==2{print $4}')
+          echo "::notice title=M0 export::scenes=$SCENES files=$FILES size=$SIZE free_after_reclaim=$((FREE_KB/1024))MB arch=$ANDROID_ARCH"
+          find "$PROJECT_PATH" -name '*.unity' -printf '::notice title=Scene %f::%s bytes\n' | head -10
           {
             echo "## M0 reconstruction report"
             echo ""
