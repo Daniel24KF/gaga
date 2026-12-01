@@ -72,6 +72,8 @@ jobs:
           dotnet-version: "8.0.x"
 
       - name: Decompile Assembly-CSharp.dll with ilspycmd
+        env:
+          DOTNET_ROLL_FORWARD: Major
         run: |
           set -o pipefail
           export PATH="$HOME/.dotnet/tools:$PATH"
