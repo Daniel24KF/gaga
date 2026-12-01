@@ -74,8 +74,10 @@ jobs:
       - name: Decompile Assembly-CSharp.dll with ilspycmd
         run: |
           set -o pipefail
+          export DOTNET_ROOT="$HOME/.dotnet"
+          export DOTNET_ROLL_FORWARD=Major
+          export PATH="$HOME/.dotnet:$HOME/.dotnet/tools:$PATH"
           dotnet tool install -g ilspycmd --version 8.2.0.7535 2>&1 | tee /tmp/ilspy.log
-          export PATH="$HOME/.dotnet/tools:$PATH"
           mkdir -p /tmp/cw_decompiled
           ilspycmd -p -o /tmp/cw_decompiled /tmp/cw_extracted/Chickenwar_Data/Managed/Assembly-CSharp.dll 2>&1 | tee -a /tmp/ilspy.log
           echo "Decompiled C# files: $(find /tmp/cw_decompiled -name '*.cs' | wc -l)"
