@@ -49,7 +49,11 @@ assert len(RESERVED) == len(REPLACEMENT), "must be length preserving"
 
 
 def rename_one(dll: pathlib.Path) -> str | None:
-    """Patch one DLL in place and rename it. Returns the new file name, or None."""
+    """Patch one DLL in place, rename it when its own identity is reserved.
+
+    Returns a human readable note, or None when the DLL did not mention the
+    reserved name at all.
+    """
     data = dll.read_bytes()
     patched = data.replace(RESERVED, REPLACEMENT)
     if patched == data:
@@ -57,13 +61,19 @@ def rename_one(dll: pathlib.Path) -> str | None:
 
     dll.write_bytes(patched)
 
-    new_path = dll.with_name(dll.name.replace(RESERVED.decode(), REPLACEMENT.decode()))
-    if new_path.exists() and new_path != dll:
+    new_name = dll.name.replace(RESERVED.decode(), REPLACEMENT.decode())
+    if new_name == dll.name:
+        # A third-party assembly that merely *references* the game assembly.
+        return f"{dll.name}: assembly reference updated in place"
+
+    new_path = dll.with_name(new_name)
+    old_meta = dll.with_name(dll.name + ".meta")
+    new_meta = new_path.with_name(new_path.name + ".meta")
+
+    if new_path.exists():
         new_path.unlink()
     dll.rename(new_path)
 
-    old_meta = dll.with_name(dll.name + ".meta")
-    new_meta = new_path.with_name(new_path.name + ".meta")
     if old_meta.exists():
         if new_meta.exists():
             new_meta.unlink()
@@ -87,13 +97,15 @@ def main(argv: list[str]) -> int:
     print(f"rename_plugins: {len(dlls)} DLL(s) in {directory}")
 
     renamed = 0
+    failures = 0
     for dll in dlls:
         before = dll.stat().st_size
         try:
             result = rename_one(dll)
         except OSError as error:
+            failures += 1
             print(f"rename_plugins: FAILED on {dll.name}: {error}", file=sys.stderr)
-            return 1
+            continue
         if result is None:
             print(f"  keep   {dll.name}")
         else:
@@ -104,7 +116,7 @@ def main(argv: list[str]) -> int:
         print("rename_plugins: no reserved identity found (nothing to rename)")
 
     print("rename_plugins: remaining DLLs:", ", ".join(sorted(p.name for p in directory.glob("*.dll"))))
-    return 0
+    return 1 if failures else 0
 
 
 if __name__ == "__main__":
