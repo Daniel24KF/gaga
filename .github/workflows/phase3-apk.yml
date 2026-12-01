@@ -203,11 +203,12 @@ jobs:
           EXP="$PWD/$PROJECT_PATH/ExportedProject"
           if [ -d "$EXP" ]; then shopt -s dotglob; mv "$EXP"/* "$PWD/$PROJECT_PATH"/; rmdir "$EXP"; fi
 
-      - name: Rename Unity-reserved plugin identities (Assembly-CSharp* -> AssemblyCSharp*)
+      - name: Rename Unity-reserved plugin identities (Assembly-CSharp -> Assembly_CSharp)
         run: |
-          export DOTNET_ROOT="$HOME/.dotnet" PATH="$HOME/.dotnet:$HOME/.dotnet/tools:$PATH"
-          dotnet run --project tools/AsmRename -c Release -- "$PROJECT_PATH/Assets/Plugins" \
-            || echo "::warning title=AsmRename::rename failed - Unity may reject the reserved Assembly-CSharp identity"
+          mkdir -p /tmp/diag
+          python3 tools/rename_plugins.py "$PROJECT_PATH/Assets/Plugins" 2>&1 | tee /tmp/diag/rename_plugins.log
+          grep -q 'Assembly-CSharp' /tmp/diag/rename_plugins.log 2>/dev/null \
+            && echo "::warning title=rename_plugins::reserved name still mentioned in the log"
           ls -la "$PROJECT_PATH/Assets/Plugins" 2>/dev/null | head -40 || true
 
       - name: Verify reconstruction, inventory & disk (M0 gate)
@@ -407,7 +408,7 @@ jobs:
             -executeMethod AndroidBuild.Build \
             -logFile - 2>&1 | tee /tmp/unity-build.log
           if ! grep -q "BUILD RESULT: Succeeded" /tmp/unity-build.log; then
-            echo "::error title=Unity build failed::$(grep -iE 'error CS|Exception|Fatal|error:' /tmp/unity-build.log | head -n 5 | tr '\n' ' ' | cut -c1-900)"
+            echo "::error title=Unity build failed::$(grep -iE 'error CS|Multiple assemblies|no matching file|Exception|Fatal|error:|is not allowed' /tmp/unity-build.log | head -n 5 | tr '\n' ' ' | cut -c1-900)"
             tail -n 120 /tmp/unity-build.log >&2
             exit 1
           fi
