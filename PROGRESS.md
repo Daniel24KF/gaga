@@ -61,6 +61,11 @@ working Dummywar pipeline (`buildalon/unity-setup@v3` +
 | `46678872141` | M1 attempt 1 | **failed** | Unity credentials present; `buildalon/unity-setup@v3` threw `Error: No version match found!` (`inputs.ts:270`) because AssetRipper writes only `m_EditorVersion:` while the action demands `m_EditorVersionWithRevision: <v> (<changeset>)`. Fix: `version-file: None`. |
 | `46680745755` | M1 attempt 2 | **failed** | Unity `6000.0.67f1` installed (20 min) and the Personal licence activated, but Unity aborted with `Scripts have compiler errors`: the decompiled `Assembly-CSharp` contains **thousands of unmendable `CS0246`** errors for obfuscated type names (`X_003Dn_003A_003DBd_007EAr...`) plus `CS0051`. Full log pulled from `gdrive:chickenwar-logs` (Drive sink now works). |
 
+| `46687422442` | M1 attempt 3 | **failed** | `ScriptExportMode: DllExportWithoutRenaming` accepted, M0 gate green, but `rename_plugins` crashed on its first error (unlink + rename to the same path) so `Assembly-CSharp.dll` stayed reserved and Unity still reported script errors. |
+| `46689849478` | M1 attempt 4 | **failed** | Rename ran, but `Unity.Timeline.dll` (which only *references* the game assembly) aborted the script. Unity errors were not visible yet, so a compact `unity-errors.txt` sink was added. |
+| `46692126890` | M1 attempt 5 | **failed** | Root cause finally visible: `Assets/Editor/AndroidBuild.cs(18,53): error CS0103: The name 'NamedBuildTarget' does not exist` - missing `using UnityEditor.Build;`. Everything else compiled. |
+| `46694440896` | M1 attempt 6 | **failed** | Scripts compiled and the Android build actually ran for **54 min**, then the editor died with `Caught fatal signal - signo:11` (exit 139) inside `BuildPipeline` while the shader compiler was working on `DefaultResourcesExtra/TextCore-SDF-SSD.shader`. Added 16 GB swap, `-job-worker-count 2`, GLES3-only graphics API and engine-code stripping. |
+
 ### Strategy change after `46680745755`: game code as DLL, not decompiled C#
 
 Unity resolves a `MonoBehaviour` in a precompiled assembly by
