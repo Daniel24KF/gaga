@@ -28,7 +28,7 @@ jobs:
       - name: Check disk space & free runner storage
         run: |
           df -h
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android || true
+          sudo rm -rf /opt/ghc /usr/local/share/boost /usr/local/lib/android || true
           df -h
 
       - name: Verify Google Drive secret is configured
