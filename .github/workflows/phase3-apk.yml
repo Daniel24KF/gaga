@@ -433,6 +433,7 @@ jobs:
             fi
           done
           echo "shaders left in the project: $(find "$PROJECT_PATH/Assets" -name '*.shader' | wc -l)"
+          echo "::notice title=Shaders in project::$(find "$PROJECT_PATH/Assets" -name '*.shader' | wc -l) .shader files remain after parking AssetRipper's copied built-ins"
           find "$PROJECT_PATH/Assets" -name '*.shader' -printf '%P\n' | head -40
 
       - name: Strip PC-only native plugin folders
@@ -462,14 +463,32 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
+          ulimit -n 65535 || true
           free -h
-          "$UNITY_EDITOR_PATH" -batchmode -quit -nographics \
-            -projectPath "$GITHUB_WORKSPACE/$PROJECT_PATH" \
-            -buildTarget Android \
-            -job-worker-count 2 \
-            -accept-apiupdate \
-            -executeMethod AndroidBuild.Build \
-            -logFile - 2>&1 | tee /tmp/unity-build.log
+          # The editor keeps dying with SIGSEGV inside BuildPipeline while the shader
+          # compiler works on Unity's built-in TextCore shaders (runs 46694440896,
+          # 46707897459, 46721558176 - memory was fine: 1 GB used, 15 GB swap idle).
+          # Shader compilation wants a graphics device, so run under Xvfb instead of
+          # -nographics, which is what game-ci's Linux images do.
+          sudo apt-get update -qq || true
+          sudo apt-get install -y -qq xvfb libgl1 libglu1-mesa libxi6 >/dev/null 2>&1 || true
+          echo "xvfb-run: $(command -v xvfb-run || echo MISSING)"
+
+          UNITY_ARGS=(-batchmode -quit
+            -projectPath "$GITHUB_WORKSPACE/$PROJECT_PATH"
+            -buildTarget Android
+            -job-worker-count 2
+            -accept-apiupdate
+            -executeMethod AndroidBuild.Build
+            -logFile -)
+
+          if command -v xvfb-run >/dev/null; then
+            echo "running under Xvfb (no -nographics)"
+            xvfb-run -a -s "-screen 0 1280x1024x24" "$UNITY_EDITOR_PATH" "${UNITY_ARGS[@]}" 2>&1 | tee /tmp/unity-build.log
+          else
+            echo "xvfb unavailable - falling back to -nographics"
+            "$UNITY_EDITOR_PATH" -nographics "${UNITY_ARGS[@]}" 2>&1 | tee /tmp/unity-build.log
+          fi
           if ! grep -q "BUILD RESULT: Succeeded" /tmp/unity-build.log; then
             echo "::error title=Unity build failed::$(grep -iE 'error CS|Multiple assemblies|no matching file|Exception|Fatal|error:|is not allowed' /tmp/unity-build.log | head -n 5 | tr '\n' ' ' | cut -c1-900)"
             tail -n 120 /tmp/unity-build.log >&2
@@ -527,6 +546,9 @@ jobs:
           df -h / >> /tmp/diag/memory.txt 2>&1 || true
           if [ -f /tmp/unity-build.log ]; then
             tail -n 800 /tmp/unity-build.log > /tmp/diag/unity-tail.txt 2>/dev/null || true
+            tail -n 80 /tmp/unity-build.log > /tmp/diag/unity-tail80.txt 2>/dev/null || true
+            grep -aoE '(Building|Gradle|il2cpp|IL2CPP|Shader|Compressing|Exporting|Building scenes|Mono|Audio)[^\r]{0,120}' \
+              /tmp/unity-build.log | tail -n 40 > /tmp/diag/unity-stage.txt 2>/dev/null || true
             grep -aiE 'error CS[0-9]+|Multiple assemblies|Reference to|is not allowed|Could not load|BUILD (FAILED|EXCEPTION)|Exception:|Fatal|Unloading broken assembly' \
               /tmp/unity-build.log | sort -u | head -n 200 > /tmp/diag/unity-errors.txt 2>/dev/null || true
             wc -l /tmp/diag/unity-errors.txt || true
@@ -535,6 +557,12 @@ jobs:
 
           # Annotations are readable through the checks API even when GitHub's
           # log blobs are unreachable.
+          if [ -s /tmp/diag/unity-tail80.txt ]; then
+            echo "::error title=Unity log tail (last 3 lines)::$(tail -n 3 /tmp/diag/unity-tail80.txt | tr '\n' ' ' | cut -c1-900)"
+          fi
+          if [ -s /tmp/diag/unity-stage.txt ]; then
+            echo "::notice title=Build stage (last 5)::$(tail -n 5 /tmp/diag/unity-stage.txt | tr '\n' ' ' | cut -c1-900)"
+          fi
           if [ -s /tmp/diag/unity-errors.txt ]; then
             echo "::error title=Unity errors (first 5)::$(head -n 5 /tmp/diag/unity-errors.txt | tr '\n' ' ' | cut -c1-900)"
           fi
