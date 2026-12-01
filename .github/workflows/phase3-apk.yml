@@ -415,6 +415,26 @@ jobs:
           CS
           wc -l "$PROJECT_PATH/Assets/Editor/AndroidBuild.cs"
 
+      - name: Park Unity's exported built-in shader copies (shader compiler crash)
+        if: env.DRY_RUN != 'true'
+        run: |
+          # AssetRipper copies Unity's whole built-in resource set into the project.
+          # Compiling those hundreds of engine shaders for GLES3 is what kills the
+          # editor (SIGSEGV in BuildPipeline, runs 46694440896 and 46707897459, both
+          # while the shader compiler worked on DefaultResourcesExtra/TextCore).
+          # They are duplicates of engine built-ins, so they are parked out of the
+          # import path instead of being destroyed.
+          mkdir -p "$RUNNER_TEMP/parked"
+          for d in DefaultResourcesExtra DefaultResources; do
+            if [ -d "$PROJECT_PATH/Assets/$d" ]; then
+              sudo cp -a "$PROJECT_PATH/Assets/$d" "$RUNNER_TEMP/parked/$d" 2>/dev/null || true
+              echo "parking Assets/$d ($(du -sh "$PROJECT_PATH/Assets/$d" | cut -f1), $(find "$PROJECT_PATH/Assets/$d" -name '*.shader' | wc -l) shaders)"
+              rm -rf "$PROJECT_PATH/Assets/$d"
+            fi
+          done
+          echo "shaders left in the project: $(find "$PROJECT_PATH/Assets" -name '*.shader' | wc -l)"
+          find "$PROJECT_PATH/Assets" -name '*.shader' -printf '%P\n' | head -40
+
       - name: Strip PC-only native plugin folders
         if: env.DRY_RUN != 'true'
         run: |
