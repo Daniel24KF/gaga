@@ -42,16 +42,26 @@ working Dummywar pipeline (`buildalon/unity-setup@v3` +
 `buildalon/activate-unity-license@v3` + direct `$UNITY_EDITOR_PATH` build).
 
 - [x] Feasibility investigation written up in `docs/PHASE3-FEASIBILITY.md`.
-- [x] `.github/workflows/phase3-apk.yml` created (18 steps):
+- [x] `.github/workflows/phase3-apk.yml` created (20 steps):
       download (rclone, read-only) → unzip → ilspycmd → AssetRipper export →
       M0 verification gate → Unity install → Linux libs → licence → build → APK artifact.
 - [x] Target architecture: **ARM64 + IL2CPP** (Snapdragon 8 Gen 3); `armv7`/Mono stays as fallback.
 - [x] Artifact retention fixed at **7 days**; repo stays public (public artifacts accepted).
 - [x] Failed runs publish a ≤1.5 MB log tail to `gdrive:chickenwar-logs/run-<n>/`
       because GitHub log blobs are unreachable from the engineering sandbox.
+- [x] Diagnostics are also emitted as **`::error::` / `::notice::` annotations**, which
+      stay readable through the checks API even when GitHub log blobs are not.
+
+### Run log (evidence)
+
+| Run | Milestone | Result | Detail |
+|-----|-----------|--------|--------|
+| `46676406825` | M0 attempt 1 | **failed** | `curl rclone.org/install.sh \| sudo bash` failed (no rclone, no unzip on the trimmed runner) and the Drive sink silently wrote nothing. |
+| `46677104166` | **M0** | **passed** (8 m 34 s) | rclone now installs via the fallback path. Export verified: **5 scenes, 21 132 files, 9.0 GB**, 95 GB free afterwards, `ProjectVersion.txt` = `6000.0.67f1`. |
+| `46678872141` | M1 attempt 1 | **failed** | Unity credentials present; `buildalon/unity-setup@v3` threw `Error: No version match found!` (`inputs.ts:270`) because AssetRipper writes only `m_EditorVersion:` while the action demands `m_EditorVersionWithRevision: <v> (<changeset>)`. Fix: `version-file: None`. |
 
 ### Milestones
-- [ ] **M0** — reconstruction + disk/inventory verified (DRY_RUN "true")
+- [x] **M0** — reconstruction + disk/inventory verified (DRY_RUN "true") — run `46677104166`
 - [ ] **M1** — compiles and produces an ARM64 APK (build test, **not** a playability claim)
 - [ ] **M2** — Android compatibility fixes (Windows-only plugins, shaders, compile errors)
 - [ ] **M3** — touch controls (patch legacy-Input scripts + runtime overlay)

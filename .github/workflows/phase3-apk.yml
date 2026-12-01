@@ -230,10 +230,24 @@ jobs:
         id: unity
         uses: buildalon/unity-setup@v3
         with:
+          # The project is generated at runtime and AssetRipper only writes
+          # `m_EditorVersion:`; unity-setup's parser demands
+          # `m_EditorVersionWithRevision: <v> (<changeset>)` and throws
+          # "No version match found!" (run 46678872141). "None" skips the file
+          # search so unity-version is authoritative - we verify the exported
+          # ProjectVersion ourselves in the M0 gate.
+          version-file: None
           unity-version: ${{ env.UNITY_VERSION }}
           build-targets: Android
           allow-security-alert: true
           cache-installation: true
+
+      - name: Report Unity install
+        if: env.DRY_RUN != 'true'
+        run: |
+          echo "UNITY_EDITOR_PATH=$UNITY_EDITOR_PATH"
+          echo "::notice title=Unity installed::$UNITY_EDITOR_PATH"
+          df -h / | tail -n 2
 
       # ---- proven Dummywar step, unchanged -------------------------------
       - name: Ensure Linux Unity runtime libs
@@ -346,7 +360,12 @@ jobs:
             -buildTarget Android \
             -executeMethod AndroidBuild.Build \
             -logFile - 2>&1 | tee /tmp/unity-build.log
-          grep -q "BUILD RESULT: Succeeded" /tmp/unity-build.log || { echo "ERROR: Unity build did not succeed" >&2; tail -n 120 /tmp/unity-build.log >&2; exit 1; }
+          if ! grep -q "BUILD RESULT: Succeeded" /tmp/unity-build.log; then
+            echo "::error title=Unity build failed::$(grep -iE 'error CS|Exception|Fatal|error:' /tmp/unity-build.log | head -n 5 | tr '\n' ' ' | cut -c1-900)"
+            tail -n 120 /tmp/unity-build.log >&2
+            exit 1
+          fi
+          echo "::notice title=APK built::$(grep -m1 'BUILD RESULT' /tmp/unity-build.log)"
 
       - name: Verify APK and report its ABIs
         if: env.DRY_RUN != 'true'
