@@ -93,6 +93,7 @@ jobs:
       - name: Run AssetRipper & sync UnityProject to Google Drive
         if: ${{ !inputs.skip_assetripper }}
         run: |
+          set -o pipefail
           mkdir -p /tmp/cw_reconstructed
           "$AR_BIN" /tmp/cw_extracted -o /tmp/cw_reconstructed 2>&1 | tee /tmp/assetripper.log
           EXP="/tmp/cw_reconstructed/ExportedProject"
