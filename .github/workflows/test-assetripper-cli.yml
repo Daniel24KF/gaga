@@ -1,6 +1,9 @@
 name: Test AssetRipper CLI & Runner Disk Space
 
 on:
+  push:
+    paths:
+      - ".github/workflows/test-assetripper-cli.yml"
   workflow_dispatch:
 
 jobs:
