@@ -42,7 +42,7 @@ working Dummywar pipeline (`buildalon/unity-setup@v3` +
 `buildalon/activate-unity-license@v3` + direct `$UNITY_EDITOR_PATH` build).
 
 - [x] Feasibility investigation written up in `docs/PHASE3-FEASIBILITY.md`.
-- [x] `.github/workflows/phase3-apk.yml` created (20 steps):
+- [x] `.github/workflows/phase3-apk.yml` created (22 steps):
       download (rclone, read-only) → unzip → ilspycmd → AssetRipper export →
       M0 verification gate → Unity install → Linux libs → licence → build → APK artifact.
 - [x] Target architecture: **ARM64 + IL2CPP** (Snapdragon 8 Gen 3); `armv7`/Mono stays as fallback.
@@ -59,6 +59,27 @@ working Dummywar pipeline (`buildalon/unity-setup@v3` +
 | `46676406825` | M0 attempt 1 | **failed** | `curl rclone.org/install.sh \| sudo bash` failed (no rclone, no unzip on the trimmed runner) and the Drive sink silently wrote nothing. |
 | `46677104166` | **M0** | **passed** (8 m 34 s) | rclone now installs via the fallback path. Export verified: **5 scenes, 21 132 files, 9.0 GB**, 95 GB free afterwards, `ProjectVersion.txt` = `6000.0.67f1`. |
 | `46678872141` | M1 attempt 1 | **failed** | Unity credentials present; `buildalon/unity-setup@v3` threw `Error: No version match found!` (`inputs.ts:270`) because AssetRipper writes only `m_EditorVersion:` while the action demands `m_EditorVersionWithRevision: <v> (<changeset>)`. Fix: `version-file: None`. |
+| `46680745755` | M1 attempt 2 | **failed** | Unity `6000.0.67f1` installed (20 min) and the Personal licence activated, but Unity aborted with `Scripts have compiler errors`: the decompiled `Assembly-CSharp` contains **thousands of unmendable `CS0246`** errors for obfuscated type names (`X_003Dn_003A_003DBd_007EAr...`) plus `CS0051`. Full log pulled from `gdrive:chickenwar-logs` (Drive sink now works). |
+
+### Strategy change after `46680745755`: game code as DLL, not decompiled C#
+
+Unity resolves a `MonoBehaviour` in a precompiled assembly by
+`{fileID: MD4(namespace + class), guid: MD5(assembly file name)}`
+(source-verified in `AssetRipper.Export.UnityProjects/Scripts/ScriptHashing.cs`:
+`CalculateScriptFileID` ignores the assembly, `CalculateAssemblyGuid` hashes the file name).
+AssetRipper's `ScriptExportMode.DllExportWithoutRenaming` therefore writes the
+**original `Assembly-CSharp*.dll` into `Assets/Plugins`** and keeps every scene/prefab
+reference valid — no decompilation, no compile errors, and IL2CPP converts the managed
+game code for ARM64 exactly like the shipped Windows build does.
+
+- `AssetRipper.Settings.json` (next to the AssetRipper binary) sets `ScriptExportMode: 3`.
+- Unity reserves the predefined assembly name `Assembly-CSharp`, so `tools/AsmRename`
+  (Mono.Cecil) renames the identity to `AssemblyCSharp`, rewrites `AssemblyReferences`,
+  and renames the DLL + `.dll.meta` **keeping the GUID** so no script reference is lost.
+- The M0 gate now fails fast if the log does not say
+  `ScriptExportMode: DllExportWithoutRenaming`.
+- Known trade-off for M3: with the game code compiled we cannot patch its C# in place;
+  touch controls will have to be an added runtime overlay that feeds synthetic input.
 
 ### Milestones
 - [x] **M0** — reconstruction + disk/inventory verified (DRY_RUN "true") — run `46677104166`

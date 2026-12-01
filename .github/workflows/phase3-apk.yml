@@ -150,6 +150,28 @@ jobs:
           chmod +x "$AR_BIN"
           echo "AR_BIN=$AR_BIN" >> "$GITHUB_ENV"
 
+      - name: Configure AssetRipper to keep the game code as DLLs
+        run: |
+          # AssetRipper reads `AssetRipper.Settings.json` from its own directory.
+          # ScriptExportMode 3 = DllExportWithoutRenaming: the ORIGINAL
+          # Assembly-CSharp*.dll are copied into Assets/Plugins and every
+          # MonoBehaviour reference in the scenes keeps pointing inside them
+          # ({fileID: MD4(ns+class), guid: MD5(assembly file name)}, which is how
+          # Unity resolves scripts in precompiled assemblies).
+          #
+          # The default Hybrid mode (run 46680745755) decompiles the obfuscated
+          # game code into 2+ GB of .cs with thousands of unmendable CS0246
+          # errors, so the project can never compile that way.
+          AR_DIR=$(dirname "$AR_BIN")
+          cat > "$AR_DIR/AssetRipper.Settings.json" <<'JSON'
+          {
+            "Import": {},
+            "Processing": {},
+            "Export": { "ScriptExportMode": 3 }
+          }
+          JSON
+          cat "$AR_DIR/AssetRipper.Settings.json"
+
       - name: AssetRipper export (synchronous; verified by HTTP status + log sentinels)
         run: |
           set -o pipefail
@@ -181,6 +203,13 @@ jobs:
           EXP="$PWD/$PROJECT_PATH/ExportedProject"
           if [ -d "$EXP" ]; then shopt -s dotglob; mv "$EXP"/* "$PWD/$PROJECT_PATH"/; rmdir "$EXP"; fi
 
+      - name: Rename Unity-reserved plugin identities (Assembly-CSharp* -> AssemblyCSharp*)
+        run: |
+          export DOTNET_ROOT="$HOME/.dotnet" PATH="$HOME/.dotnet:$HOME/.dotnet/tools:$PATH"
+          dotnet run --project tools/AsmRename -c Release -- "$PROJECT_PATH/Assets/Plugins" \
+            || echo "::warning title=AsmRename::rename failed - Unity may reject the reserved Assembly-CSharp identity"
+          ls -la "$PROJECT_PATH/Assets/Plugins" 2>/dev/null | head -40 || true
+
       - name: Verify reconstruction, inventory & disk (M0 gate)
         run: |
           test -f "$PROJECT_PATH/ProjectSettings/ProjectVersion.txt" || { echo "ERROR: no ProjectVersion.txt" >&2; exit 1; }
@@ -199,6 +228,23 @@ jobs:
 
           rm -rf "$RUNNER_TEMP/cw_extracted" /tmp/AssetRipper /tmp/assetripper.tar.xz
           df -h /
+          echo "== managed plugins (game code as DLLs) =="
+          find "$PROJECT_PATH/Assets/Plugins" -maxdepth 1 -name '*.dll' -printf '%f %s bytes\n' 2>/dev/null | head -30 || true
+          DLLS=$(find "$PROJECT_PATH/Assets/Plugins" -maxdepth 1 -name '*.dll' 2>/dev/null | wc -l)
+          echo "plugin dll count: $DLLS"
+          if grep -q 'ScriptExportMode: DllExportWithoutRenaming' /tmp/assetripper.log; then
+            echo "::notice title=ScriptExportMode::DllExportWithoutRenaming - original game assemblies kept as plugins"
+          else
+            echo "::error title=ScriptExportMode::$(grep -m1 'ScriptExportMode' /tmp/assetripper.log || echo 'not logged')"
+            echo "ERROR: AssetRipper did not use the DLL script export mode" >&2
+            exit 1
+          fi
+          if [ -d "$PROJECT_PATH/Assets/Scripts/Assembly-CSharp" ]; then
+            echo "::error title=Decompiled scripts present::DLL export did not take effect - the project cannot compile"
+            exit 1
+          fi
+          [ "$DLLS" -ge 1 ] || { echo "::error::no managed plugin DLLs in Assets/Plugins"; exit 1; }
+
           FREE_KB=$(df -Pk / | awk 'NR==2{print $4}')
           echo "::notice title=M0 export::scenes=$SCENES files=$FILES size=$SIZE free_after_reclaim=$((FREE_KB/1024))MB arch=$ANDROID_ARCH"
           find "$PROJECT_PATH" -name '*.unity' -printf '::notice title=Scene %f::%s bytes\n' | head -10
