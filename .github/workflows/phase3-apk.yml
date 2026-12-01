@@ -341,6 +341,7 @@ jobs:
           using System.IO;
           using System.Linq;
           using UnityEditor;
+          using UnityEditor.Build;
           using UnityEditor.Build.Reporting;
           using UnityEngine;
 
@@ -354,7 +355,6 @@ jobs:
                       string arch = (Environment.GetEnvironmentVariable("ANDROID_ARCH") ?? "armv7").Trim().ToLowerInvariant();
 
                       PlayerSettings.SetApplicationIdentifier(BuildTargetGroup.Android, "com.daniel24kf.chickenwar");
-                      PlayerSettings.SetApplicationIdentifier(NamedBuildTarget.Android, "com.daniel24kf.chickenwar");
                       PlayerSettings.productName = "CHICKENWAR";
                       PlayerSettings.companyName = "Daniel24KF";
 
