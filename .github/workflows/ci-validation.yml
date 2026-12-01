@@ -1,0 +1,74 @@
+name: CI Validation & Project Inspection
+
+on:
+  push:
+    paths-ignore:
+      - "PROGRESS.md"
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * 1" # Weekly maintenance validation on Mondays at 03:00 UTC
+
+concurrency:
+  group: ci-validation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Inspect & Validate Repository
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Prepare log directory
+        run: mkdir -p logs
+
+      - name: Check Bash script syntax
+        run: |
+          set -e
+          for f in scripts/*.sh; do
+            [ -e "$f" ] || continue
+            echo "Checking syntax: $f"
+            bash -n "$f"
+          done
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck scripts/*.sh
+          else
+            echo "shellcheck not installed; skipped."
+          fi
+
+      - name: Check Python script syntax
+        run: |
+          set -e
+          for f in scripts/*.py; do
+            [ -e "$f" ] || continue
+            echo "Compiling: $f"
+            python3 -m py_compile "$f"
+          done
+
+      - name: Run project inspection
+        run: |
+          python3 scripts/inspect_project.py | tee logs/project-inspection.json
+
+      - name: Run dependency check
+        run: |
+          bash scripts/check_dependencies.sh | tee logs/dependencies.log
+
+      - name: Validate Android build configuration
+        run: |
+          python3 scripts/validate_android_config.py | tee logs/android-config.log
+
+      - name: Upload validation logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-validation-logs-${{ github.run_number }}
+          path: logs/
+          retention-days: 14

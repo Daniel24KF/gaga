@@ -1,0 +1,134 @@
+name: Unity Android APK Build
+
+on:
+  push:
+    paths:
+      - "Assets/**"
+      - "Packages/**"
+      - "ProjectSettings/**"
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: "Android build type"
+        required: true
+        default: "debug"
+        type: choice
+        options:
+          - debug
+          - release
+      unity_version:
+        description: "Override Unity version (leave empty to auto-detect)"
+        required: false
+        default: ""
+        type: string
+
+concurrency:
+  group: unity-android-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  prepare:
+    name: Check Unity & Android Readiness
+    runs-on: ubuntu-latest
+    outputs:
+      unity_present: ${{ steps.check.outputs.unity_present }}
+      unity_version: ${{ steps.check.outputs.unity_version }}
+      license_present: ${{ steps.check.outputs.license_present }}
+      build_date: ${{ steps.check.outputs.build_date }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check project and license readiness
+        id: check
+        env:
+          HAS_UNITY_LICENSE: ${{ secrets.UNITY_LICENSE != '' }}
+          HAS_UNITY_EMAIL: ${{ secrets.UNITY_EMAIL != '' }}
+        run: |
+          build_date="$(date -u +%Y%m%d)"
+          echo "build_date=$build_date" >> "$GITHUB_OUTPUT"
+
+          if [ -f "ProjectSettings/ProjectVersion.txt" ]; then
+            echo "unity_present=true" >> "$GITHUB_OUTPUT"
+            detected_ver="$(grep '^m_EditorVersion:' ProjectSettings/ProjectVersion.txt | awk '{print $2}' || true)"
+            override_ver="${{ inputs.unity_version }}"
+            if [ -n "$override_ver" ]; then
+              echo "unity_version=$override_ver" >> "$GITHUB_OUTPUT"
+            else
+              echo "unity_version=$detected_ver" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "unity_present=false" >> "$GITHUB_OUTPUT"
+            echo "unity_version=" >> "$GITHUB_OUTPUT"
+            echo "NOTICE: ProjectSettings/ProjectVersion.txt not found. Unity project is not initialized yet."
+          fi
+
+          if [ "$HAS_UNITY_LICENSE" = "true" ] || [ "$HAS_UNITY_EMAIL" = "true" ]; then
+            echo "license_present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "license_present=false" >> "$GITHUB_OUTPUT"
+            echo "NOTICE: Unity license secrets (UNITY_LICENSE or UNITY_EMAIL/UNITY_PASSWORD) are not configured."
+          fi
+
+  build-android:
+    name: Build Android APK
+    needs: prepare
+    if: needs.prepare.outputs.unity_present == 'true' && needs.prepare.outputs.license_present == 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Cache Unity Library
+        uses: actions/cache@v4
+        with:
+          path: Library
+          key: Library-Android-${{ needs.prepare.outputs.unity_version }}-${{ hashFiles('Assets/**', 'Packages/**') }}
+          restore-keys: |
+            Library-Android-${{ needs.prepare.outputs.unity_version }}-
+            Library-Android-
+
+      - name: Build Android APK with Unity
+        uses: game-ci/unity-builder@v4
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+        with:
+          targetPlatform: Android
+          unityVersion: ${{ needs.prepare.outputs.unity_version }}
+          androidAppBundle: false
+          androidExportType: androidProject
+          buildName: chickenwar-${{ inputs.build_type || 'debug' }}-${{ needs.prepare.outputs.build_date }}
+          buildsPath: build
+
+      - name: Verify APK was produced
+        run: |
+          apk_count=$(find build -type f -name "*.apk" | wc -l)
+          if [ "$apk_count" -eq 0 ]; then
+            echo "ERROR: Unity build completed but no .apk file was produced!" >&2
+            exit 1
+          fi
+          echo "Verified $apk_count APK file(s) produced:"
+          find build -type f -name "*.apk" -exec ls -lh {} +
+
+      - name: Upload Android APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: chickenwar-android-${{ inputs.build_type || 'debug' }}-${{ needs.prepare.outputs.build_date }}-run${{ github.run_number }}
+          path: build/**/*.apk
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload Build Logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unity-android-build-logs-${{ github.run_number }}
+          path: |
+            build/**/*.log
+            Logs/
+          retention-days: 14
