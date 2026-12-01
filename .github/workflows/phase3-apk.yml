@@ -35,11 +35,11 @@ env:
   PROJECT_PATH: game
   # ---- branch-runnable switches -------------------------------------------
   DRY_RUN: "false"      # "true" = M0 only. "false" = M1 (Unity + APK).
-  # arm64  => IL2CPP + ARM64 (blocked: the obfuscated Assembly-CSharp contains type
-  #           references IL2CPP cannot resolve, see PROGRESS.md run 46735601678)
-  # mono64 => Mono + ARM64  (Mono resolves types lazily, like the shipped build)
+  # arm64  => IL2CPP + ARM64  (the only backend that can produce arm64-v8a; Mono cannot,
+  #           Unity just silently ships armeabi-v7a or fails with "Target architecture
+  #           not specified", see PROGRESS.md run 46749490899)
   # armv7  => Mono + ARMv7
-  ANDROID_ARCH: mono64
+  ANDROID_ARCH: arm64
   # -------------------------------------------------------------------------
   UNITY_ALLOW_SECURITY_ALERT: "1"
 
@@ -232,6 +232,32 @@ jobs:
           EXP="$PWD/$PROJECT_PATH/ExportedProject"
           if [ -d "$EXP" ]; then shopt -s dotglob; mv "$EXP"/* "$PWD/$PROJECT_PATH"/; rmdir "$EXP"; fi
 
+      - name: Restore the pristine game assemblies from the archive
+        run: |
+          # AssetRipper round-trips every assembly through AsmResolver. The bytes that
+          # actually ran on Windows are still in Chickenwar_Data/Managed, so put those
+          # back (same file names, same GUIDs) and log whether the exporter changed them.
+          MANAGED="$RUNNER_TEMP/cw_extracted/Chickenwar_Data/Managed"
+          PLUGINS="$PROJECT_PATH/Assets/Plugins"
+          mkdir -p /tmp/diag
+          restored=0
+          for src in "$MANAGED"/*.dll; do
+            [ -f "$src" ] || continue
+            base=$(basename "$src")
+            dst="$PLUGINS/$base"
+            [ -f "$dst" ] || continue
+            before=$(md5sum "$dst" | cut -d' ' -f1)
+            after=$(md5sum "$src" | cut -d' ' -f1)
+            if [ "$before" = "$after" ]; then
+              echo "  identical  $base"
+            else
+              echo "  exporter changed $base ($before -> $after), restoring the archive copy"
+              cp -f "$src" "$dst"
+              restored=$((restored+1))
+            fi
+          done | tee /tmp/diag/pristine.log
+          echo "::notice title=Pristine assemblies::$(grep -c 'exporter changed' /tmp/diag/pristine.log || true) of $(ls "$MANAGED"/*.dll 2>/dev/null | wc -l) plugin assemblies differed from the archive and were restored"
+
       - name: Rename Unity-reserved plugin identities (Assembly-CSharp -> Assembly_CSharp)
         run: |
           mkdir -p /tmp/diag
@@ -239,6 +265,22 @@ jobs:
           grep -q 'Assembly-CSharp' /tmp/diag/rename_plugins.log 2>/dev/null \
             && echo "::warning title=rename_plugins::reserved name still mentioned in the log"
           ls -la "$PROJECT_PATH/Assets/Plugins" 2>/dev/null | head -40 || true
+
+      - name: Repair illegal type references (UnityLinker blocker)
+        run: |
+          set +e
+          cp tools/asmfix/AsmFix.csproj.txt tools/asmfix/AsmFix.csproj
+          export DOTNET_ROOT="$HOME/.dotnet" PATH="$HOME/.dotnet:$HOME/.dotnet/tools:$PATH"
+          dotnet run --project tools/asmfix -c Release -- "$PROJECT_PATH/Assets/Plugins" \
+            > /tmp/diag/asmfix.log 2>&1
+          rc=$?
+          set -e
+          tail -n 30 /tmp/diag/asmfix.log || true
+          if [ $rc -ne 0 ]; then
+            echo "::warning title=AsmFix::tool failed (rc=$rc): $(tail -n 4 /tmp/diag/asmfix.log | tr '\n' ' ' | cut -c1-600)"
+          else
+            echo "::notice title=AsmFix::$(grep -m1 '^AsmFix:' /tmp/diag/asmfix.log || echo 'no summary line')"
+          fi
 
       - name: Verify reconstruction, inventory & disk (M0 gate)
         run: |
