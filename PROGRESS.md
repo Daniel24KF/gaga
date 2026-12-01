@@ -66,6 +66,19 @@ working Dummywar pipeline (`buildalon/unity-setup@v3` +
 | `46692126890` | M1 attempt 5 | **failed** | Root cause finally visible: `Assets/Editor/AndroidBuild.cs(18,53): error CS0103: The name 'NamedBuildTarget' does not exist` - missing `using UnityEditor.Build;`. Everything else compiled. |
 | `46694440896` | M1 attempt 6 | **failed** | Scripts compiled and the Android build actually ran for **54 min**, then the editor died with `Caught fatal signal - signo:11` (exit 139) inside `BuildPipeline` while the shader compiler was working on `DefaultResourcesExtra/TextCore-SDF-SSD.shader`. Added 16 GB swap, `-job-worker-count 2`, GLES3-only graphics API and engine-code stripping. |
 
+| `46707897459` | M1 attempt 7 | **failed** | Added 16 GB swap + `-job-worker-count 2` + GLES3-only + engine-code stripping. Same `Caught fatal signal - signo:11` (exit 139) after 60 min. Post-mortem `memory.txt`: **1.0 Gi used, 15 Gi swap idle** - it is not an out-of-memory kill. |
+| `46721558176` | M1 attempt 8 | **failed** | Parked AssetRipper's copied `Assets/DefaultResources*`, same crash at 58 min. Note: `file=Assets/DefaultResourcesExtra/TextCore/TextCore-SDF-SSD.shader` in the shader-compiler logs is Unity's **engine-internal** path for built-in shaders, not a project file, so parking project copies cannot remove it. |
+
+### Current hypothesis for the shader-compiler SIGSEGV (M2)
+
+Unity 6000.0.67f1 batchmode on `ubuntu-latest` crashes in `BuildPipeline` while compiling
+**built-in** shaders for GLES3 with `-nographics` (a null graphics device). Shader
+compilation on Linux CI is normally done with a virtual display - that is what game-ci's
+images do - so the build now runs under `xvfb-run -a -s "-screen 0 1280x1024x24"`
+**without** `-nographics` (falling back to `-nographics` if `xvfb-run` is unavailable),
+with `ulimit -n 65535`, and reports the last build stage so a repeat failure is pinpointed
+instead of guessed.
+
 ### Strategy change after `46680745755`: game code as DLL, not decompiled C#
 
 Unity resolves a `MonoBehaviour` in a precompiled assembly by
