@@ -69,7 +69,23 @@ working Dummywar pipeline (`buildalon/unity-setup@v3` +
 | `46707897459` | M1 attempt 7 | **failed** | Added 16 GB swap + `-job-worker-count 2` + GLES3-only + engine-code stripping. Same `Caught fatal signal - signo:11` (exit 139) after 60 min. Post-mortem `memory.txt`: **1.0 Gi used, 15 Gi swap idle** - it is not an out-of-memory kill. |
 | `46721558176` | M1 attempt 8 | **failed** | Parked AssetRipper's copied `Assets/DefaultResources*`, same crash at 58 min. Note: `file=Assets/DefaultResourcesExtra/TextCore/TextCore-SDF-SSD.shader` in the shader-compiler logs is Unity's **engine-internal** path for built-in shaders, not a project file, so parking project copies cannot remove it. |
 
-### Current hypothesis for the shader-compiler SIGSEGV (M2)
+| `46734510149` | M1 attempt 9 | **failed** | AssetRipper release lookup hit unauthenticated GitHub API limits; the download step is now authenticated (`github.token`), retried three times and has a release-tag fallback. |
+| `46735601678` | M1 attempt 10 | **failed, new information** | **Xvfb fixed the SIGSEGV** - the build ran through import, `Building scenes`, `Building Resources` and the whole shader compiler (61 min). It then died in IL2CPP: `System.ArgumentException: Unresolved type reference : BodycamPrototype.BCAirportInsertion/#ua-mV(7b?P78!5?'l3,a:18 in module Assembly_CSharp.dll with scope mscorlib` - the obfuscator left type references with characters no compiler accepts, which Mono tolerated but IL2CPP resolves strictly. |
+
+### Sig-seg follow-up (resolved)
+
+Running the editor under `xvfb-run` **without** `-nographics` removed the shader-compiler
+crash entirely (run `46735601678` reached IL2CPP). This is now the default path in the
+workflow, with a `-nographics` fallback.
+
+### IL2CPP blocker and the Mono pivot (M2)
+
+`Assembly-CSharp.dll` references types whose names contain `#`, `(`, `?`, `'`, `,`, `:`
+(obfuscator output). Mono binds them lazily, which is how the shipped Windows build runs;
+IL2CPP resolves every reference up front and aborts the whole build. Until the assembly is
+repaired (a full de-obfuscation pass), the pipeline builds **Mono + ARM64** (`ANDROID_ARCH:
+mono64`), which still produces `lib/arm64-v8a` for the Snapdragon 8 Gen 3. IL2CPP stays
+available behind `ANDROID_ARCH: arm64`.
 
 Unity 6000.0.67f1 batchmode on `ubuntu-latest` crashes in `BuildPipeline` while compiling
 **built-in** shaders for GLES3 with `-nographics` (a null graphics device). Shader

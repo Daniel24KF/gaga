@@ -35,7 +35,11 @@ env:
   PROJECT_PATH: game
   # ---- branch-runnable switches -------------------------------------------
   DRY_RUN: "false"      # "true" = M0 only. "false" = M1 (Unity + APK).
-  ANDROID_ARCH: arm64   # arm64 => IL2CPP (Snapdragon 8 Gen 3). armv7 => Mono.
+  # arm64  => IL2CPP + ARM64 (blocked: the obfuscated Assembly-CSharp contains type
+  #           references IL2CPP cannot resolve, see PROGRESS.md run 46735601678)
+  # mono64 => Mono + ARM64  (Mono resolves types lazily, like the shipped build)
+  # armv7  => Mono + ARMv7
+  ANDROID_ARCH: mono64
   # -------------------------------------------------------------------------
   UNITY_ALLOW_SECURITY_ALERT: "1"
 
@@ -384,15 +388,14 @@ jobs:
                       PlayerSettings.productName = "CHICKENWAR";
                       PlayerSettings.companyName = "Daniel24KF";
 
-                      if (arch == "arm64")
+                      bool il2cpp = arch != "mono64" && arch != "armv7";
+                      PlayerSettings.SetScriptingBackend(NamedBuildTarget.Android,
+                          il2cpp ? ScriptingImplementation.IL2CPP : ScriptingImplementation.Mono2x);
+                      PlayerSettings.Android.targetArchitectures =
+                          arch == "armv7" ? AndroidArchitecture.ARMv7 : AndroidArchitecture.ARM64;
+                      if (il2cpp)
                       {
-                          PlayerSettings.SetScriptingBackend(NamedBuildTarget.Android, ScriptingImplementation.IL2CPP);
-                          PlayerSettings.Android.targetArchitectures = AndroidArchitecture.ARM64;
-                      }
-                      else
-                      {
-                          PlayerSettings.SetScriptingBackend(NamedBuildTarget.Android, ScriptingImplementation.Mono2x);
-                          PlayerSettings.Android.targetArchitectures = AndroidArchitecture.ARMv7;
+                          PlayerSettings.stripEngineCode = true;
                       }
 
                       // GLES3 only: Vulkan support doubles the shader variants that have to be
@@ -400,8 +403,6 @@ jobs:
                       // 46694440896 (SIGSEGV after ~54 min of building).
                       PlayerSettings.SetUseDefaultGraphicsAPIs(BuildTarget.Android, false);
                       PlayerSettings.SetGraphicsAPIs(BuildTarget.Android, new[] { GraphicsDeviceType.OpenGLES3 });
-                      PlayerSettings.stripEngineCode = true;
-
                       PlayerSettings.Android.minSdkVersion = AndroidSdkVersions.AndroidApiLevel24;
                       PlayerSettings.Android.forceInternetPermission = true;
                       PlayerSettings.Android.forceSDCardPermission = true;
