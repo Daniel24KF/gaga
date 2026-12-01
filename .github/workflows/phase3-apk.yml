@@ -140,14 +140,39 @@ jobs:
           echo "decompiled .cs files: $(find "$RUNNER_TEMP/cw_decompiled" -name '*.cs' | wc -l)"
 
       - name: Download AssetRipper
+        env:
+          GH_TOKEN_FOR_API: ${{ github.token }}
         run: |
+          set -o pipefail
           mkdir -p /tmp/AssetRipper
-          AR_URL=$(curl -s https://api.github.com/repos/AssetRipper/AssetRipper/releases/latest \
-            | python3 -c "import sys,json;d=json.load(sys.stdin);print(next(a['browser_download_url'] for a in d['assets'] if 'linux_x64' in a['name'].lower() and a['name'].endswith('.tar.xz')))")
-          curl -sSL "$AR_URL" -o /tmp/assetripper.tar.xz
-          tar -xf /tmp/assetripper.tar.xz -C /tmp/AssetRipper
+          AR_URL=""
+          for attempt in 1 2 3; do
+            AR_URL=$(curl -sS --max-time 60 \
+              -H "Authorization: Bearer $GH_TOKEN_FOR_API" \
+              -H "Accept: application/vnd.github+json" \
+              https://api.github.com/repos/AssetRipper/AssetRipper/releases/latest \
+              | python3 -c "import sys,json;d=json.load(sys.stdin);print(next(a['browser_download_url'] for a in d.get('assets',[]) if 'linux_x64' in a['name'].lower() and a['name'].endswith('.tar.xz')))" 2>/dev/null)
+            [ -n "$AR_URL" ] && break
+            echo "attempt $attempt: release lookup failed, retrying"
+            sleep 15
+          done
+          if [ -z "$AR_URL" ]; then
+            TAG=$(curl -sSI --max-time 60 https://github.com/AssetRipper/AssetRipper/releases/latest \
+              | tr -d '\r' | awk -F'/tag/' 'tolower($1) ~ /location/ {print $2}' | head -n 1)
+            echo "::warning title=AssetRipper API::falling back to release tag '$TAG'"
+            [ -n "$TAG" ] && AR_URL="https://github.com/AssetRipper/AssetRipper/releases/download/$TAG/AssetRipper_linux_x64.tar.xz"
+          fi
+          if [ -z "$AR_URL" ]; then
+            echo "::error title=AssetRipper download::could not resolve a release asset URL"
+            exit 1
+          fi
+          echo "downloading $AR_URL"
+          curl -sSLf --retry 3 --retry-delay 10 "$AR_URL" -o /tmp/assetripper.tar.xz || { echo "::error title=AssetRipper download::curl failed for $AR_URL"; exit 1; }
+          tar -xf /tmp/assetripper.tar.xz -C /tmp/AssetRipper || { echo "::error title=AssetRipper download::tar extraction failed"; exit 1; }
           AR_BIN=$(find /tmp/AssetRipper -type f -name "AssetRipper*" ! -name "*.dll" ! -name "*.so" ! -name "*.json" | head -n 1)
+          [ -n "$AR_BIN" ] || { echo "::error title=AssetRipper download::no binary in the archive"; exit 1; }
           chmod +x "$AR_BIN"
+          echo "::notice title=AssetRipper::$AR_BIN from $AR_URL"
           echo "AR_BIN=$AR_BIN" >> "$GITHUB_ENV"
 
       - name: Configure AssetRipper to keep the game code as DLLs
