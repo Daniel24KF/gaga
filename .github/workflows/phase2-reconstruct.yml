@@ -66,17 +66,18 @@ jobs:
           rm -f /tmp/cw_work/chickenwar-win-64.zip
           df -h
 
-      - name: Set up .NET 9
+      - name: Set up .NET 8
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: "9.0.x"
+          dotnet-version: "8.0.x"
 
       - name: Decompile Assembly-CSharp.dll with ilspycmd
         run: |
-          dotnet tool install -g ilspycmd
+          set -o pipefail
+          dotnet tool install -g ilspycmd --version 8.2.0.7535 2>&1 | tee /tmp/ilspy.log
           export PATH="$HOME/.dotnet/tools:$PATH"
           mkdir -p /tmp/cw_decompiled
-          ilspycmd -p -o /tmp/cw_decompiled /tmp/cw_extracted/Chickenwar_Data/Managed/Assembly-CSharp.dll 2>&1 | tee /tmp/ilspy.log
+          ilspycmd -p -o /tmp/cw_decompiled /tmp/cw_extracted/Chickenwar_Data/Managed/Assembly-CSharp.dll 2>&1 | tee -a /tmp/ilspy.log
           echo "Decompiled C# files: $(find /tmp/cw_decompiled -name '*.cs' | wc -l)"
 
       - name: Upload decompiled scripts to private Google Drive
