@@ -90,12 +90,30 @@ jobs:
           echo "AR_BIN=$AR_BIN" >> "$GITHUB_ENV"
           "$AR_BIN" --help > /tmp/assetripper_help.log 2>&1 || true
 
-      - name: Run AssetRipper & sync UnityProject to Google Drive
+      - name: Run AssetRipper (--headless HTTP API) & sync UnityProject to Google Drive
         if: ${{ !inputs.skip_assetripper }}
         run: |
           set -o pipefail
           mkdir -p /tmp/cw_reconstructed
-          "$AR_BIN" /tmp/cw_extracted -o /tmp/cw_reconstructed 2>&1 | tee /tmp/assetripper.log
+          "$AR_BIN" --headless --port 5000 --log --log-path /tmp/assetripper.log &
+          AR_PID=$!
+          trap "kill $AR_PID 2>/dev/null || true" EXIT
+
+          echo "Waiting for AssetRipper HTTP server on port 5000..."
+          for i in $(seq 1 30); do
+            if curl -s -o /dev/null http://127.0.0.1:5000/; then
+              echo "AssetRipper server ready."
+              break
+            fi
+            sleep 1
+          done
+
+          echo "Loading /tmp/cw_extracted..."
+          curl -sf -X POST "http://127.0.0.1:5000/LoadFolder" -d "path=/tmp/cw_extracted"
+          echo "Exporting Unity project to /tmp/cw_reconstructed..."
+          curl -sf -X POST "http://127.0.0.1:5000/Export/UnityProject" -d "path=/tmp/cw_reconstructed"
+
+          kill $AR_PID 2>/dev/null || true
           EXP="/tmp/cw_reconstructed/ExportedProject"
           [ -d "$EXP" ] || EXP="/tmp/cw_reconstructed"
           echo "Recovered scenes:"
