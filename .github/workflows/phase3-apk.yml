@@ -43,7 +43,7 @@ env:
   ANDROID_ARCH: arm64
   # -------------------------------------------------------------------------
   UNITY_ALLOW_SECURITY_ALERT: "1"
-  PIPELINE_REV: "cache-v8"
+  PIPELINE_REV: "zip64-v9"
 
 jobs:
   apk:
@@ -510,6 +510,75 @@ jobs:
           }
           CS
           wc -l "$PROJECT_PATH/Assets/Editor/AndroidBuild.cs"
+
+          # The reconstructed game payload is larger than 4 GB, so Gradle's default zip
+          # settings are not enough: `:unityLibrary:bundleReleaseLocalLintAar` fails with
+          # "Archive's size exceeds the limit of 4GByte" (run 46881768202). Unity generates
+          # the Gradle project during BuildPlayer, so the only reliable moment to patch it is
+          # the IPostGenerateGradleAndroidProject callback, which runs after generation and
+          # before Gradle is invoked.
+          cat > "$PROJECT_PATH/Assets/Editor/GradleZip64.cs" <<'CS'
+          using System.IO;
+          using UnityEditor.Android;
+          using UnityEngine;
+
+          public class GradleZip64 : IPostGenerateGradleAndroidProject
+          {
+              public int callbackOrder
+              {
+                  get { return 1; }
+              }
+
+              public void OnPostGenerateGradleAndroidProject(string path)
+              {
+                  string root = path;
+                  for (int guard = 0; guard < 8 && root != null; guard++)
+                  {
+                      if (File.Exists(Path.Combine(root, "settings.gradle")) ||
+                          File.Exists(Path.Combine(root, "settings.gradle.kts")))
+                      {
+                          break;
+                      }
+
+                      root = Path.GetDirectoryName(root);
+                  }
+
+                  if (string.IsNullOrEmpty(root))
+                  {
+                      Debug.LogWarning("GradleZip64: could not find the generated Gradle root from " + path);
+                      return;
+                  }
+
+                  string buildFile = Path.Combine(root, "build.gradle");
+                  string properties = Path.Combine(root, "gradle.properties");
+                  const string snippet = "\nallprojects {\n    tasks.withType(Zip).configureEach {\n        zip64 = true\n    }\n}\n";
+
+                  if (File.Exists(buildFile))
+                  {
+                      string text = File.ReadAllText(buildFile);
+                      if (text.Contains("zip64"))
+                      {
+                          Debug.Log("GradleZip64: zip64 already present in " + buildFile);
+                      }
+                      else
+                      {
+                          File.AppendAllText(buildFile, snippet);
+                          Debug.Log("GradleZip64: appended zip64 to " + buildFile);
+                      }
+                  }
+                  else
+                  {
+                      Debug.LogWarning("GradleZip64: no build.gradle at " + buildFile);
+                  }
+
+                  if (File.Exists(properties) && !File.ReadAllText(properties).Contains("org.gradle.jvmargs"))
+                  {
+                      File.AppendAllText(properties, "\norg.gradle.jvmargs=-Xmx4096m -XX:MaxMetaspaceSize=1024m\n");
+                  }
+              }
+          }
+          CS
+          wc -l "$PROJECT_PATH/Assets/Editor/GradleZip64.cs"
 
       - name: Repair illegal type references (UnityLinker blocker)
         if: env.DRY_RUN != 'true'
