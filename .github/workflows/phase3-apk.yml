@@ -43,7 +43,7 @@ env:
   ANDROID_ARCH: arm64
   # -------------------------------------------------------------------------
   UNITY_ALLOW_SECURITY_ALERT: "1"
-  PIPELINE_REV: "redir-v6"
+  PIPELINE_REV: "dedupe-v7"
 
 jobs:
   apk:
@@ -469,44 +469,10 @@ jobs:
           CS
           wc -l "$PROJECT_PATH/Assets/Editor/AndroidBuild.cs"
 
-      - name: Normalise mangled metadata names (UnityLinker blocker)
-        if: env.DRY_RUN != 'true'
-        run: |
-          mkdir -p /tmp/diag
-          set +e
-          probe_before=$(grep -rc --binary-files=text '#ua-mV' "$PROJECT_PATH/Assets" 2>/dev/null | grep -v ':0$' | head -20)
-          set -e
-          set +e
-          python3 tools/strheap_fix.py "$PROJECT_PATH/Assets/Plugins" > /tmp/diag/strheap.log 2>&1
-          rc=$?
-          set -e
-          set +e
-          probe_after=$(grep -rc --binary-files=text '#ua-mV' "$PROJECT_PATH/Assets" 2>/dev/null | grep -v ':0$' | head -20)
-          {
-            echo "== probe '#ua-mV' BEFORE normalising (count file) =="
-            echo "${probe_before:-none}"
-            echo "== probe '#ua-mV' AFTER normalising (count file) =="
-            echo "${probe_after:-none}"
-            echo "== assemblies named Assembly?CSharp =="
-            find "$PROJECT_PATH" -name 'Assembly?CSharp*.dll' -printf '%s %p\n' 2>/dev/null | head -20
-            echo "== game assembly heap line =="
-            grep -E "Assembly_CSharp\.dll:|SKIPPED" /tmp/diag/strheap.log | head -10
-          } > /tmp/diag/probe.log 2>&1
-          set -e
-          cat /tmp/diag/probe.log
-          echo "--- strheap_fix (first 30 lines) ---"
-          head -n 30 /tmp/diag/strheap.log || true
-          echo "--- strheap_fix (summary) ---"
-          grep -E "^strheap_fix:|rewritten" /tmp/diag/strheap.log | tail -n 12 || true
-          if [ $rc -ne 0 ]; then
-            echo "::warning title=strheap_fix::tool exited rc=$rc"
-          else
-            echo "::notice title=strheap_fix::$(grep '^strheap_fix:' /tmp/diag/strheap.log | tail -n 1)"
-          fi
-
       - name: Repair illegal type references (UnityLinker blocker)
         if: env.DRY_RUN != 'true'
         run: |
+          mkdir -p /tmp/diag
           set +e
           cp tools/asmfix/AsmFix.csproj.txt tools/asmfix/AsmFix.csproj
           export DOTNET_ROOT="$HOME/.dotnet" PATH="$HOME/.dotnet:$HOME/.dotnet/tools:$PATH"
@@ -515,6 +481,11 @@ jobs:
             "$PROJECT_PATH/Assets/Plugins" "$MANAGED_DIR" "$MANAGED_DIR/UnityEngine" \
             > /tmp/diag/asmfix.log 2>&1
           rc=$?
+          # AsmFix renames everything it can reach, collision-safely. The raw heap pass runs
+          # afterwards, purely as a net for names Cecil cannot see; after AsmFix it is a
+          # no-op, which is exactly what we want (a raw pass cannot deduplicate).
+          python3 tools/strheap_fix.py "$PROJECT_PATH/Assets/Plugins" > /tmp/diag/strheap.log 2>&1 || true
+          grep -E "^strheap_fix:" /tmp/diag/strheap.log || true
           set -e
           echo "--- AsmFix output (first 40 lines) ---"
           head -n 40 /tmp/diag/asmfix.log || true

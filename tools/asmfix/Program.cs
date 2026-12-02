@@ -18,11 +18,14 @@ using Mono.Cecil;
 // ------------
 // 1. SANITIZE. Every metadata name (types, methods, fields, parameters, generic parameters,
 //    member references, the assembly identity) is rewritten so it only contains characters
-//    that are legal and boring. Anything else becomes '_'. The rule is applied identically
-//    to definitions and to references in every assembly, so a definition and the reference
-//    to it always end up with the same name and simply start resolving.
-//    tools/strheap_fix.py does the same job directly on the raw #Strings heap; this pass
-//    additionally covers anything Cecil has to reconstruct.
+//    that are legal and boring. Anything else becomes '_', and the name gains a stable
+//    fingerprint of the original ("_ua_mV_7b_P78_5__l3_a_18_3f2a1b9c") because the
+//    obfuscator emits hundreds of names built only from Unicode format characters: cleaning
+//    those to plain '_' would map many *distinct* types onto the *same* name, and IL2CPP
+//    then dies with "Unhandled compare for <Module>/_______ ... and <Module>/_______ ..."
+//    while collecting generics. The fingerprint is derived from the original string, so a
+//    definition and the references to it always agree (in every assembly) while every name
+//    stays unique.
 // 2. RESCOPE. A reference to a type that this very module defines, but whose resolution
 //    scope says `mscorlib`, is re-pointed at the local TypeDefinition.
 // 3. REDIRECT. A reference that still cannot be resolved anywhere is pointed at
@@ -280,8 +283,29 @@ internal static class MetadataNames
             return 0;
         }
 
-        assign(cleaned);
+        // Collisions are fatal, not cosmetic. The obfuscator emitted hundreds of names made
+        // only of Unicode format characters, so cleaning them to '_' maps many *distinct*
+        // types onto the *same* name. IL2CPP then cannot order two different types and dies
+        // with "Unhandled compare for <Module>/_______ ... and <Module>/_______ ..." while
+        // collecting generics. A stable hash of the original name keeps every name unique
+        // and still matches definitions with the references to them (both see the same
+        // original string, in every assembly).
+        assign(cleaned + "_" + Fingerprint(current));
         return 1;
+    }
+
+    private static string Fingerprint(string value)
+    {
+        uint hash = 2166136261;
+        foreach (char character in value)
+        {
+            hash ^= (byte)(character & 0xFF);
+            hash *= 16777619;
+            hash ^= (byte)(character >> 8);
+            hash *= 16777619;
+        }
+
+        return hash.ToString("x8");
     }
 
     public static string Clean(string name)
