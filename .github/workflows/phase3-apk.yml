@@ -43,7 +43,7 @@ env:
   ANDROID_ARCH: arm64
   # -------------------------------------------------------------------------
   UNITY_ALLOW_SECURITY_ALERT: "1"
-  PIPELINE_REV: "asmgix-v3"
+  PIPELINE_REV: "strheap-v4"
 
 jobs:
   apk:
@@ -469,6 +469,23 @@ jobs:
           CS
           wc -l "$PROJECT_PATH/Assets/Editor/AndroidBuild.cs"
 
+      - name: Normalise mangled metadata names (UnityLinker blocker)
+        if: env.DRY_RUN != 'true'
+        run: |
+          set +e
+          python3 tools/strheap_fix.py "$PROJECT_PATH/Assets/Plugins" > /tmp/diag/strheap.log 2>&1
+          rc=$?
+          set -e
+          echo "--- strheap_fix (first 30 lines) ---"
+          head -n 30 /tmp/diag/strheap.log || true
+          echo "--- strheap_fix (summary) ---"
+          grep -E "^strheap_fix:|rewritten" /tmp/diag/strheap.log | tail -n 12 || true
+          if [ $rc -ne 0 ]; then
+            echo "::warning title=strheap_fix::tool exited rc=$rc"
+          else
+            echo "::notice title=strheap_fix::$(grep '^strheap_fix:' /tmp/diag/strheap.log | tail -n 1)"
+          fi
+
       - name: Repair illegal type references (UnityLinker blocker)
         if: env.DRY_RUN != 'true'
         run: |
@@ -488,7 +505,7 @@ jobs:
           if [ $rc -ne 0 ]; then
             echo "::warning title=AsmFix::tool failed (rc=$rc): $(tail -n 4 /tmp/diag/asmfix.log | tr '\n' ' ' | cut -c1-600)"
           else
-            echo "::notice title=AsmFix::$(grep '^AsmFix: redirected' /tmp/diag/asmfix.log || echo 'no summary line')"
+            echo "::notice title=AsmFix::$(grep '^AsmFix: sanitized' /tmp/diag/asmfix.log || echo 'no summary line')"
           fi
 
       - name: Park Unity's exported built-in shader copies (shader compiler crash)

@@ -2,29 +2,32 @@ using Mono.Cecil;
 
 // AsmFix <pluginsDirectory> [extraAssemblySearchDir ...]
 //
-// The game's Assembly-CSharp was protected with metadata UnityLinker refuses to load:
+// WHY THIS EXISTS
+// ---------------
+// CHICKENWAR's Assembly-CSharp was protected with metadata names that no compiler would
+// ever emit ("#ua-mV(7b?P78!5?'l3,a:18", plus names built out of Unicode format
+// characters). Mono binds references lazily, so the shipped Windows build runs, but the
+// Android pipeline runs UnityLinker over everything first and it aborts with:
 //
 //   System.ArgumentException: Unresolved type reference :
 //   BodycamPrototype.BCAirportInsertion/#ua-mV(7b?P78!5?'l3,a:18
 //   in module `Assembly_CSharp.dll` with scope `mscorlib, Version=2.0.0.0, ...`
 //
-// Mono binds references lazily, which is why the shipped Windows build runs, but the
-// Android pipeline runs UnityLinker over everything first and it aborts.
+// WHAT IT DOES
+// ------------
+// 1. SANITIZE. Every metadata name (types, methods, fields, properties, events,
+//    parameters, member references) is rewritten so it only contains characters that are
+//    legal and boring: letters, digits, '_', '.', '`', '<', '>', '$', '@', '='.
+//    Anything else becomes '_'. The rule is applied identically to definitions and to
+//    references, in every assembly, so a definition and the reference to it always end up
+//    with the same name and simply start resolving. This is the fix for the mangled names.
+// 2. RESCOPE. A reference to a type that this very module defines, but whose resolution
+//    scope says `mscorlib`, is re-pointed at the local TypeDefinition.
+// 3. REDIRECT. A reference that still cannot be resolved anywhere is pointed at
+//    System.Object so the linker has something valid to bind.
 //
-// Two independent corruptions are repaired here, both by re-pointing metadata only:
-//
-//   1. SELF-SCOPED REFERENCES. A TypeReference to a type that is defined in this very
-//      module but whose resolution scope says `mscorlib`. UnityLinker tries to find it in
-//      mscorlib and fails. Fix: point the reference at the local TypeDefinition (and, for
-//      nested types, chain DeclaringType to the real definitions).
-//
-//   2. DANGLING OBFUSCATED REFERENCES. A TypeReference whose name contains characters no
-//      compiler accepts and which matches nothing anywhere. Fix: redirect it to
-//      System.Object, which every assembly can resolve.
-//
-// Everything else - real names, real definitions, IL - is left byte-for-byte alone.
-// The tool always prints a report, so a run tells us exactly what the metadata contains
-// even when nothing needs fixing.
+// It always prints a per-assembly report, so even a run that fixes nothing tells us exactly
+// what the metadata contains.
 
 if (args.Length < 1)
 {
@@ -43,14 +46,12 @@ string[] searchDirectories = args.Skip(1).Where(Directory.Exists).ToArray();
 Console.WriteLine($"AsmFix: plugins={directory}");
 Console.WriteLine($"AsmFix: extraSearchDirs=[{string.Join("; ", searchDirectories)}]");
 
-int filesScanned = 0;
-int filesChanged = 0;
-int selfScopedFixed = 0;
-int redirected = 0;
-int nestedRedirected = 0;
-int illegalTypeDefs = 0;
-int corlibTypeRefs = 0;
-int logLimit = 40;
+const string probe = "#ua-mV";
+
+int totalSanitized = 0;
+int totalRescoped = 0;
+int totalRedirected = 0;
+int totalFailures = 0;
 
 foreach (string dll in Directory.GetFiles(directory, "*.dll", SearchOption.TopDirectoryOnly))
 {
@@ -59,6 +60,8 @@ foreach (string dll in Directory.GetFiles(directory, "*.dll", SearchOption.TopDi
 
     try
     {
+        int rawHits = CountOccurrences(File.ReadAllBytes(dll), probe);
+
         var resolver = new DefaultAssemblyResolver();
         resolver.AddSearchDirectory(directory);
         foreach (string searchDirectory in searchDirectories)
@@ -75,196 +78,302 @@ foreach (string dll in Directory.GetFiles(directory, "*.dll", SearchOption.TopDi
         });
 
         ModuleDefinition module = assembly.MainModule;
-        filesScanned++;
+        int sanitized = 0;
 
-        // Every type this module defines, by full name, plus the definition itself and
-        // the chain of declaring types needed to rebuild a nested reference correctly.
-        var definitions = new Dictionary<string, TypeDefinition>(StringComparer.Ordinal);
-        var pending = new Stack<TypeDefinition>(module.Types);
-        while (pending.Count > 0)
         {
-            TypeDefinition type = pending.Pop();
+            string assemblyName = Sanitize(assembly.Name.Name);
+            if (assemblyName != assembly.Name.Name)
+            {
+                assembly.Name.Name = assemblyName;
+                sanitized++;
+            }
+        }
+
+        // ---- 1. sanitize every name, definitions and references alike ----------------
+        foreach (TypeDefinition type in AllTypes(module))
+        {
+            sanitized += SanitizeName(type);
+            foreach (MethodDefinition method in type.Methods)
+            {
+                sanitized += SanitizeName(method);
+                foreach (ParameterDefinition parameter in method.Parameters)
+                {
+                    sanitized += SanitizeName(parameter);
+                }
+            }
+
+            foreach (FieldDefinition field in type.Fields)
+            {
+                sanitized += SanitizeName(field);
+            }
+
+            foreach (MethodDefinition method in type.Methods)
+            {
+                if (method.HasGenericParameters)
+                {
+                    foreach (GenericParameter genericParameter in method.GenericParameters)
+                    {
+                        sanitized += SanitizeName(genericParameter);
+                    }
+                }
+            }
+
+            if (type.HasGenericParameters)
+            {
+                foreach (GenericParameter genericParameter in type.GenericParameters)
+                {
+                    sanitized += SanitizeName(genericParameter);
+                }
+            }
+        }
+
+        foreach (TypeReference reference in module.GetTypeReferences())
+        {
+            sanitized += SanitizeName(reference);
+        }
+
+        foreach (MemberReference reference in module.GetMemberReferences())
+        {
+            sanitized += reference switch
+            {
+                MethodReference method => SanitizeName(method),
+                FieldReference field => SanitizeName(field),
+                _ => 0,
+            };
+        }
+
+        // ---- 2 + 3. repair what still does not resolve ------------------------------
+        var definitions = new Dictionary<string, TypeDefinition>(StringComparer.Ordinal);
+        foreach (TypeDefinition type in AllTypes(module))
+        {
             if (!definitions.ContainsKey(type.FullName))
             {
                 definitions.Add(type.FullName, type);
             }
-
-            if (HasIllegalCharacters(type.Name))
-            {
-                illegalTypeDefs++;
-                if (illegalTypeDefs <= logLimit)
-                {
-                    Console.WriteLine($"  {fileName}: ILLEGAL TypeDef '{type.FullName}' base='{type.BaseType?.FullName ?? "-"}' methods={type.Methods.Count}");
-                }
-            }
-
-            foreach (TypeDefinition nested in type.NestedTypes)
-            {
-                pending.Push(nested);
-            }
         }
 
-        List<TypeReference> typeReferences = module.GetTypeReferences().ToList();
-        var toRescope = new List<TypeReference>();
-        var toRedirect = new List<TypeReference>();
+        int rescoped = 0;
+        int redirected = 0;
+        var unresolved = new List<string>();
 
-        foreach (TypeReference reference in typeReferences)
+        foreach (TypeReference reference in module.GetTypeReferences())
         {
-            string scope = reference.Scope?.Name ?? string.Empty;
-            bool corlibScoped =
-                scope == "mscorlib" ||
-                scope == "System.Private.CoreLib" ||
-                scope == "netstandard" ||
-                scope == "System.Runtime";
-
-            if (corlibScoped)
+            if (definitions.TryGetValue(reference.FullName, out TypeDefinition? definition))
             {
-                corlibTypeRefs++;
-            }
-
-            // 1. Does this module define the very type the reference names?
-            if (definitions.ContainsKey(reference.FullName))
-            {
-                if (corlibScoped || reference.DeclaringType is not null || reference.Scope is ModuleDefinition)
+                string scope = reference.Scope?.Name ?? string.Empty;
+                bool wrongScope = reference.Scope is ModuleDefinition == false;
+                if (wrongScope || reference.DeclaringType is not null)
                 {
-                    toRescope.Add(reference);
+                    if (definition.DeclaringType is not null)
+                    {
+                        reference.DeclaringType = definition.DeclaringType;
+                    }
+                    else
+                    {
+                        reference.DeclaringType = null;
+                        reference.Scope = module;
+                    }
+
+                    reference.Namespace = definition.Namespace;
+                    reference.Name = definition.Name;
+                    rescoped++;
                 }
 
                 continue;
             }
 
-            // 2. Anything else with an impossible name is dangling - send it to Object.
-            if (HasIllegalCharacters(reference.Name) || (reference.DeclaringType is not null && HasIllegalCharacters(reference.DeclaringType.Name)))
+            bool resolvable;
+            try
             {
-                bool resolvable;
-                try
-                {
-                    resolvable = reference.Resolve() is not null;
-                }
-                catch (Exception)
-                {
-                    resolvable = false;
-                }
-
-                if (!resolvable)
-                {
-                    toRedirect.Add(reference);
-                    if (redirected + toRedirect.Count <= logLimit)
-                    {
-                        Console.WriteLine($"  {fileName}: DANGLING name='{reference.Name}' ns='{reference.Namespace}' scope='{scope}' declaring={reference.DeclaringType?.FullName ?? "-"}");
-                    }
-                }
+                resolvable = reference.Resolve() is not null;
             }
-            else if (corlibScoped && IsGameLookingName(reference))
+            catch (Exception)
             {
-                // A legal-looking name scoped to mscorlib that this module also cannot
-                // define: worth seeing, but do not touch it blindly.
-                if (corlibTypeRefs <= logLimit)
-                {
-                    Console.WriteLine($"  {fileName}: odd corlib ref '{reference.FullName}'");
-                }
-            }
-        }
-
-        if (toRescope.Count == 0 && toRedirect.Count == 0)
-        {
-            continue;
-        }
-
-        foreach (TypeReference reference in toRescope)
-        {
-            TypeDefinition definition = definitions[reference.FullName];
-            if (definition.DeclaringType is not null)
-            {
-                reference.DeclaringType = definition.DeclaringType;
-                reference.Namespace = definition.Namespace;
-                reference.Name = definition.Name;
-            }
-            else
-            {
-                reference.DeclaringType = null;
-                reference.Namespace = definition.Namespace;
-                reference.Name = definition.Name;
-                reference.Scope = module;
+                resolvable = false;
             }
 
-            selfScopedFixed++;
-            if (selfScopedFixed <= logLimit)
+            if (resolvable)
             {
-                Console.WriteLine($"  {fileName}: RESCOPE '{reference.FullName}' -> local definition");
-            }
-        }
-
-        foreach (TypeReference reference in toRedirect)
-        {
-            if (reference.DeclaringType is not null)
-            {
-                reference.DeclaringType = null;
-                nestedRedirected++;
+                continue;
             }
 
+            unresolved.Add($"{reference.FullName} (scope={reference.Scope?.Name ?? "?"})");
+            if (unresolved.Count <= 15)
+            {
+                Console.WriteLine($"  {fileName}: UNRESOLVED '{reference.FullName}' scope='{reference.Scope?.Name ?? "?"}' declaring='{reference.DeclaringType?.FullName ?? "-"}'");
+            }
+
+            reference.DeclaringType = null;
             reference.Namespace = "System";
             reference.Name = "Object";
             redirected++;
         }
 
-        string temporary = dll + ".fixed";
-        assembly.Write(temporary);
-        assembly.Dispose();
-        assembly = null;
+        totalSanitized += sanitized;
+        totalRescoped += rescoped;
+        totalRedirected += redirected;
 
-        File.Delete(dll);
-        File.Move(temporary, dll);
-        filesChanged++;
-        Console.WriteLine($"  {fileName}: rewritten ({toRescope.Count} rescoped, {toRedirect.Count} redirected)");
+        Console.WriteLine($"  {fileName}: assembly='{assembly.Name.Name}' typeRefs={module.GetTypeReferences().Count} namesSanitized={sanitized} rescoped={rescoped} unresolvedPlusRedirected={redirected} rawProbeHits={rawHits}");
+
+        if (sanitized > 0 || rescoped > 0 || redirected > 0)
+        {
+            string temporary = dll + ".fixed";
+            assembly.Write(temporary);
+            assembly.Dispose();
+            assembly = null;
+            File.Delete(dll);
+            File.Move(temporary, dll);
+            Console.WriteLine($"  {fileName}: rewritten");
+        }
+        else
+        {
+            assembly.Dispose();
+            assembly = null;
+        }
     }
     catch (Exception exception)
     {
         assembly?.Dispose();
-        Console.WriteLine($"  {fileName}: skipped ({exception.GetType().Name}: {exception.Message})");
+        totalFailures++;
+        Console.WriteLine($"  {fileName}: FAILED ({exception.GetType().Name}: {exception.Message})");
     }
 }
 
-Console.WriteLine($"AsmFix: scanned {filesScanned} file(s); typeRefs scoped to a core library: {corlibTypeRefs}; illegal TypeDefs: {illegalTypeDefs}");
-Console.WriteLine($"AsmFix: rescoped {selfScopedFixed} self reference(s), redirected {redirected} dangling reference(s) ({nestedRedirected} nested) in {filesChanged} rewritten file(s)");
+Console.WriteLine($"AsmFix: sanitized {totalSanitized} name(s), rescoped {totalRescoped} self reference(s), redirected {totalRedirected} unresolved reference(s); {totalFailures} file failure(s)");
 return 0;
 
-static bool HasIllegalCharacters(string? name)
+static IEnumerable<TypeDefinition> AllTypes(ModuleDefinition module)
 {
-    if (string.IsNullOrEmpty(name))
+    var pending = new Stack<TypeDefinition>(module.Types);
+    while (pending.Count > 0)
     {
-        return false;
-    }
-
-    foreach (char character in name)
-    {
-        if (char.IsLetterOrDigit(character))
+        TypeDefinition type = pending.Pop();
+        yield return type;
+        foreach (TypeDefinition nested in type.NestedTypes)
         {
-            continue;
-        }
-
-        switch (character)
-        {
-            case '_':
-            case '.':
-            case '`':
-            case '<':
-            case '>':
-            case '$':
-            case '@':
-                continue;
-            default:
-                return true;
+            pending.Push(nested);
         }
     }
-
-    return false;
 }
 
-// Names that look like they belong to the game rather than the BCL: no dots, not a
-// known System type. Used only for reporting.
-static bool IsGameLookingName(TypeReference reference)
+static int SanitizeName(TypeReference type)
 {
-    string ns = reference.Namespace ?? string.Empty;
-    return ns.Length > 0 && !ns.StartsWith("System", StringComparison.Ordinal);
+    string sanitized = Sanitize(type.Name);
+    if (sanitized == type.Name)
+    {
+        return 0;
+    }
+
+    type.Name = sanitized;
+    return 1;
+}
+
+static int SanitizeName(MethodReference method)
+{
+    string sanitized = Sanitize(method.Name);
+    if (sanitized == method.Name)
+    {
+        return 0;
+    }
+
+    method.Name = sanitized;
+    return 1;
+}
+
+static int SanitizeName(FieldReference field)
+{
+    string sanitized = Sanitize(field.Name);
+    if (sanitized == field.Name)
+    {
+        return 0;
+    }
+
+    field.Name = sanitized;
+    return 1;
+}
+
+static int SanitizeName(ParameterDefinition parameter)
+{
+    if (string.IsNullOrEmpty(parameter.Name))
+    {
+        return 0;
+    }
+
+    string sanitized = Sanitize(parameter.Name);
+    if (sanitized == parameter.Name)
+    {
+        return 0;
+    }
+
+    parameter.Name = sanitized;
+    return 1;
+}
+
+static int SanitizeName(GenericParameter parameter)
+{
+    string sanitized = Sanitize(parameter.Name);
+    if (sanitized == parameter.Name)
+    {
+        return 0;
+    }
+
+    parameter.Name = sanitized;
+    return 1;
+}
+
+static bool IsLegal(char character)
+{
+    // Keep every character that Roslyn, Unity and IL2CPP emit themselves; replace the rest.
+    // '=' is needed by __StaticArrayInitTypeSize=N, '|' by Roslyn local functions,
+    // '-' and '.' by assembly and namespace identities.
+    if (character == '_' || character == '.' || character == '`' || character == '<' ||
+        character == '>' || character == '$' || character == '@' || character == '=' ||
+        character == '|' || character == '-')
+    {
+        return true;
+    }
+
+    return character < 0x7F && char.IsLetterOrDigit(character);
+}
+
+static string Sanitize(string name)
+{
+    char[] characters = name.ToCharArray();
+    bool changed = false;
+    for (int i = 0; i < characters.Length; i++)
+    {
+        if (!IsLegal(characters[i]))
+        {
+            characters[i] = '_';
+            changed = true;
+        }
+    }
+
+    return changed ? new string(characters) : name;
+}
+
+static int CountOccurrences(byte[] haystack, string needle)
+{
+    byte[] pattern = System.Text.Encoding.ASCII.GetBytes(needle);
+    int hits = 0;
+    for (int i = 0; i <= haystack.Length - pattern.Length; i++)
+    {
+        bool match = true;
+        for (int j = 0; j < pattern.Length; j++)
+        {
+            if (haystack[i + j] != pattern[j])
+            {
+                match = false;
+                break;
+            }
+        }
+
+        if (match)
+        {
+            hits++;
+            i += pattern.Length - 1;
+        }
+    }
+
+    return hits;
 }
