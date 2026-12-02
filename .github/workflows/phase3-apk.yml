@@ -472,10 +472,19 @@ jobs:
       - name: Normalise mangled metadata names (UnityLinker blocker)
         if: env.DRY_RUN != 'true'
         run: |
+          mkdir -p /tmp/diag
+          echo "--- obfuscated probe BEFORE normalising (file: hits) ---"
+          grep -rlc --binary-files=text '#ua-mV' "$PROJECT_PATH/Assets" 2>/dev/null | head -10 || true
+          echo "--- assembly identities before the build ---"
+          find "$PROJECT_PATH" -name 'Assembly?CSharp*.dll' -printf '%s %p\n' 2>/dev/null | head -10
           set +e
           python3 tools/strheap_fix.py "$PROJECT_PATH/Assets/Plugins" > /tmp/diag/strheap.log 2>&1
           rc=$?
           set -e
+          echo "--- obfuscated probe AFTER normalising (file: hits) ---"
+          grep -rlc --binary-files=text '#ua-mV' "$PROJECT_PATH/Assets" 2>/dev/null | head -10 || true
+          echo "--- per-assembly heap report (game assembly first) ---"
+          grep -E "Assembly_CSharp\.dll:|SKIPPED" /tmp/diag/strheap.log | head -10 || true
           echo "--- strheap_fix (first 30 lines) ---"
           head -n 30 /tmp/diag/strheap.log || true
           echo "--- strheap_fix (summary) ---"

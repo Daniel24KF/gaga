@@ -53,6 +53,26 @@ jobs:
             python3 -m py_compile "$f"
           done
 
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Compile the metadata repair tool (AsmFix)
+        run: |
+          set -e
+          cp tools/asmfix/AsmFix.csproj.txt tools/asmfix/AsmFix.csproj
+          dotnet build tools/asmfix/AsmFix.csproj -c Release --nologo
+
+      - name: Check tools/ Python syntax
+        run: |
+          set -e
+          for f in tools/*.py; do
+            [ -e "$f" ] || continue
+            echo "Compiling: $f"
+            python3 -m py_compile "$f"
+          done
+
       - name: Run project inspection
         run: |
           python3 scripts/inspect_project.py | tee logs/project-inspection.json
