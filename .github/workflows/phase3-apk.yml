@@ -43,7 +43,7 @@ env:
   ANDROID_ARCH: arm64
   # -------------------------------------------------------------------------
   UNITY_ALLOW_SECURITY_ALERT: "1"
-  PIPELINE_REV: "dedupe-v7"
+  PIPELINE_REV: "cache-v8"
 
 jobs:
   apk:
@@ -76,6 +76,33 @@ jobs:
           android: false
           tool-cache: false
           swap-storage: true
+
+      # ---- caching ---------------------------------------------------------------
+      # Unity 6 editor *and* its Android module (SDK/NDK/OpenJDK live under
+      # PlaybackEngines/AndroidPlayer) are already cached by unity-setup's
+      # cache-installation: true - a warm install takes ~2 min instead of ~15.
+      # Added here: the reusable tool chain pieces (Gradle dependencies and wrapper,
+      # NuGet packages for the metadata repair tool, Unity's per-user shader cache).
+      # Never cached: credentials, Unity licence files, APKs and the 9 GB exported
+      # asset tree (it exceeds the 10 GB repository cache budget and would evict the
+      # Unity install, which is the single most valuable entry).
+      - name: Restore toolchain caches (Gradle, NuGet, Unity user cache)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            ~/.nuget/packages
+            ~/.cache/unity3d
+          key: toolchain-${{ runner.os }}-${{ env.UNITY_VERSION }}-v1-${{ github.run_id }}
+          restore-keys: |
+            toolchain-${{ runner.os }}-${{ env.UNITY_VERSION }}-v1-
+
+      - name: Restore AssetRipper download cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/assetripper
+          key: assetripper-linux-x64-2.0.0
 
       - name: Install rclone & fetch original archive (READ ONLY)
         env:
@@ -172,8 +199,16 @@ jobs:
             echo "::error title=AssetRipper download::could not resolve a release asset URL"
             exit 1
           fi
-          echo "downloading $AR_URL"
-          curl -sSLf --retry 3 --retry-delay 10 "$AR_URL" -o /tmp/assetripper.tar.xz || { echo "::error title=AssetRipper download::curl failed for $AR_URL"; exit 1; }
+          AR_CACHE="$HOME/.cache/assetripper/AssetRipper_linux_x64.tar.xz"
+          if [ -s "$AR_CACHE" ]; then
+            echo "using cached $AR_CACHE ($(stat -c%s "$AR_CACHE") bytes) instead of downloading"
+            cp "$AR_CACHE" /tmp/assetripper.tar.xz
+          else
+            echo "downloading $AR_URL"
+            curl -sSLf --retry 3 --retry-delay 10 "$AR_URL" -o /tmp/assetripper.tar.xz || { echo "::error title=AssetRipper download::curl failed for $AR_URL"; exit 1; }
+            mkdir -p "$(dirname "$AR_CACHE")"
+            cp /tmp/assetripper.tar.xz "$AR_CACHE" || true
+          fi
           tar -xf /tmp/assetripper.tar.xz -C /tmp/AssetRipper || { echo "::error title=AssetRipper download::tar extraction failed"; exit 1; }
           AR_BIN=$(find /tmp/AssetRipper -type f -name "AssetRipper*" ! -name "*.dll" ! -name "*.so" ! -name "*.json" | head -n 1)
           [ -n "$AR_BIN" ] || { echo "::error title=AssetRipper download::no binary in the archive"; exit 1; }
@@ -540,6 +575,20 @@ jobs:
           free -h
           df -h /
 
+      - name: Restore Unity project caches (shader cache, script assemblies)
+        if: env.DRY_RUN != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          # Unity's shader cache is the expensive thing to rebuild: 74 shaders have to be
+          # compiled for GLES3 every run. It is keyed on editor version + target
+          # architecture, never on our own workflow file, so the entry survives retries.
+          path: |
+            ${{ env.PROJECT_PATH }}/Library/ShaderCache
+            ${{ env.PROJECT_PATH }}/Library/PlayerScriptAssemblies
+          key: unity-project-${{ runner.os }}-${{ env.UNITY_VERSION }}-${{ env.ANDROID_ARCH }}-v1-${{ github.run_id }}
+          restore-keys: |
+            unity-project-${{ runner.os }}-${{ env.UNITY_VERSION }}-${{ env.ANDROID_ARCH }}-v1-
+
       - name: Build Android APK on host
         if: env.DRY_RUN != 'true'
         shell: bash
@@ -601,6 +650,18 @@ jobs:
             echo "| Native ABIs in APK | \`${ABIS:-none}\` |"
             echo "| Artifact retention | 7 days (public repo: downloadable by anyone) |"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save Unity project caches
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          # Saved even when the build fails, so a retry inherits the shader cache that the
+          # failed attempt already populated.
+          path: |
+            ${{ env.PROJECT_PATH }}/Library/ShaderCache
+            ${{ env.PROJECT_PATH }}/Library/PlayerScriptAssemblies
+          key: unity-project-${{ runner.os }}-${{ env.UNITY_VERSION }}-${{ env.ANDROID_ARCH }}-v1-${{ github.run_id }}
 
       - name: Upload APK artifact
         if: env.DRY_RUN != 'true'
