@@ -466,7 +466,14 @@ jobs:
                       // 46694440896 (SIGSEGV after ~54 min of building).
                       PlayerSettings.SetUseDefaultGraphicsAPIs(BuildTarget.Android, false);
                       PlayerSettings.SetGraphicsAPIs(BuildTarget.Android, new[] { GraphicsDeviceType.OpenGLES3 });
+                      // Gradle refuses to configure :launcher with
+                      // "android.defaultConfig.versionCode is set to 0, but it should be a
+                      // positive integer" (run 46867182345) - AssetRipper's exported
+                      // ProjectSettings carry no bundle version at all.
+                      PlayerSettings.bundleVersion = "1.0.0";
+                      PlayerSettings.Android.bundleVersionCode = 1;
                       PlayerSettings.Android.minSdkVersion = AndroidSdkVersions.AndroidApiLevel24;
+                      PlayerSettings.Android.targetSdkVersion = AndroidSdkVersions.AndroidApiLevelAuto;
                       PlayerSettings.Android.forceInternetPermission = true;
                       PlayerSettings.Android.forceSDCardPermission = true;
                       EditorUserBuildSettings.buildAppBundle = false;
