@@ -118,8 +118,10 @@ foreach (string dll in Directory.GetFiles(directory, "*.dll", SearchOption.TopDi
             }
         }
 
+        int typeRefCount = 0;
         foreach (TypeReference reference in module.GetTypeReferences())
         {
+            typeRefCount++;
             sanitized += MetadataNames.Sanitize(reference);
         }
 
@@ -196,7 +198,7 @@ foreach (string dll in Directory.GetFiles(directory, "*.dll", SearchOption.TopDi
         totalRescoped += rescoped;
         totalRedirected += redirected;
 
-        Console.WriteLine($"  {fileName}: assembly='{assembly.Name.Name}' typeRefs={module.GetTypeReferences().Count} namesSanitized={sanitized} rescoped={rescoped} redirected={redirected} probeHits={probeHits}");
+        Console.WriteLine($"  {fileName}: assembly='{assembly.Name.Name}' typeRefs={typeRefCount} namesSanitized={sanitized} rescoped={rescoped} redirected={redirected} probeHits={probeHits}");
 
         bool changed = sanitized > 0 || rescoped > 0 || redirected > 0;
         if (changed)
