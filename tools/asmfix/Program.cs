@@ -118,10 +118,20 @@ foreach (string dll in Directory.GetFiles(directory, "*.dll", SearchOption.TopDi
             }
         }
 
+        // References whose *original* name was obfuscated. Only these may ever be
+        // redirected: an ordinary engine reference that our resolver merely cannot see
+        // (UnityEngine.CoreModule is not always where Cecil looks) must be left untouched,
+        // otherwise a valid signature such as Scene::get_handle() gets wrecked.
+        var obfuscated = new HashSet<TypeReference>();
         int typeRefCount = 0;
         foreach (TypeReference reference in module.GetTypeReferences())
         {
             typeRefCount++;
+            if (!string.Equals(MetadataNames.Clean(reference.Name), reference.Name, StringComparison.Ordinal))
+            {
+                obfuscated.Add(reference);
+            }
+
             sanitized += MetadataNames.Sanitize(reference);
         }
 
@@ -165,6 +175,11 @@ foreach (string dll in Directory.GetFiles(directory, "*.dll", SearchOption.TopDi
                     rescoped++;
                 }
 
+                continue;
+            }
+
+            if (!obfuscated.Contains(reference))
+            {
                 continue;
             }
 
@@ -269,7 +284,7 @@ internal static class MetadataNames
         return 1;
     }
 
-    private static string Clean(string name)
+    public static string Clean(string name)
     {
         char[] characters = name.ToCharArray();
         bool changed = false;
