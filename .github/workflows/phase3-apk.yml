@@ -43,7 +43,7 @@ env:
   ANDROID_ARCH: arm64
   # -------------------------------------------------------------------------
   UNITY_ALLOW_SECURITY_ALERT: "1"
-  PIPELINE_REV: "zip64-v9"
+  PIPELINE_REV: "fdlimit-v10"
 
 jobs:
   apk:
@@ -660,17 +660,29 @@ jobs:
           # architecture, never on our own workflow file, so the entry survives retries.
           path: |
             ${{ env.PROJECT_PATH }}/Library/ShaderCache
-            ${{ env.PROJECT_PATH }}/Library/PlayerScriptAssemblies
-          key: unity-project-${{ runner.os }}-${{ env.UNITY_VERSION }}-${{ env.ANDROID_ARCH }}-v1-${{ github.run_id }}
+          key: unity-project-${{ runner.os }}-${{ env.UNITY_VERSION }}-${{ env.ANDROID_ARCH }}-v2-${{ github.run_id }}
           restore-keys: |
-            unity-project-${{ runner.os }}-${{ env.UNITY_VERSION }}-${{ env.ANDROID_ARCH }}-v1-
+            unity-project-${{ runner.os }}-${{ env.UNITY_VERSION }}-${{ env.ANDROID_ARCH }}-v2-
 
       - name: Build Android APK on host
         if: env.DRY_RUN != 'true'
         shell: bash
         run: |
           set -o pipefail
-          ulimit -n 65535 || true
+          # Unity's Mono aborts when a descriptor number reaches sysconf(_SC_OPEN_MAX):
+          #   pal_utilities.h:160: Assertion `fd < sysconf(_SC_OPEN_MAX) && "Requested file
+          #   descriptor exceeds maximum number of files allowed to be open at a time."'
+          # (run 46896680218, fatal signal 6 during "Compiling Scripts"). Bee + the ILPP
+          # server open a lot of descriptors for a project with 20k assets, so push the
+          # limit to the hard maximum instead of a fixed 65535.
+          sudo sysctl -w fs.file-max=2097152 >/dev/null 2>&1 || true
+          HARD_NOFILE=$(ulimit -Hn)
+          if [ "$HARD_NOFILE" = "unlimited" ]; then
+            ulimit -n 1048576 || true
+          else
+            ulimit -n "$HARD_NOFILE" || true
+          fi
+          echo "open-file limit: soft=$(ulimit -Sn) hard=$(ulimit -Hn) fs.file-max=$(cat /proc/sys/fs/file-max)"
           free -h
           # The editor keeps dying with SIGSEGV inside BuildPipeline while the shader
           # compiler works on Unity's built-in TextCore shaders (runs 46694440896,
@@ -736,8 +748,7 @@ jobs:
           # failed attempt already populated.
           path: |
             ${{ env.PROJECT_PATH }}/Library/ShaderCache
-            ${{ env.PROJECT_PATH }}/Library/PlayerScriptAssemblies
-          key: unity-project-${{ runner.os }}-${{ env.UNITY_VERSION }}-${{ env.ANDROID_ARCH }}-v1-${{ github.run_id }}
+          key: unity-project-${{ runner.os }}-${{ env.UNITY_VERSION }}-${{ env.ANDROID_ARCH }}-v2-${{ github.run_id }}
 
       - name: Upload APK artifact
         if: env.DRY_RUN != 'true'
