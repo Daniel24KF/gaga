@@ -43,7 +43,7 @@ env:
   ANDROID_ARCH: arm64
   # -------------------------------------------------------------------------
   UNITY_ALLOW_SECURITY_ALERT: "1"
-  PIPELINE_REV: "strheap-v4"
+  PIPELINE_REV: "probe-v5"
 
 jobs:
   apk:
@@ -473,18 +473,27 @@ jobs:
         if: env.DRY_RUN != 'true'
         run: |
           mkdir -p /tmp/diag
-          echo "--- obfuscated probe BEFORE normalising (file: hits) ---"
-          grep -rlc --binary-files=text '#ua-mV' "$PROJECT_PATH/Assets" 2>/dev/null | head -10 || true
-          echo "--- assembly identities before the build ---"
-          find "$PROJECT_PATH" -name 'Assembly?CSharp*.dll' -printf '%s %p\n' 2>/dev/null | head -10
+          set +e
+          probe_before=$(grep -rc --binary-files=text '#ua-mV' "$PROJECT_PATH/Assets" 2>/dev/null | grep -v ':0$' | head -20)
+          set -e
           set +e
           python3 tools/strheap_fix.py "$PROJECT_PATH/Assets/Plugins" > /tmp/diag/strheap.log 2>&1
           rc=$?
           set -e
-          echo "--- obfuscated probe AFTER normalising (file: hits) ---"
-          grep -rlc --binary-files=text '#ua-mV' "$PROJECT_PATH/Assets" 2>/dev/null | head -10 || true
-          echo "--- per-assembly heap report (game assembly first) ---"
-          grep -E "Assembly_CSharp\.dll:|SKIPPED" /tmp/diag/strheap.log | head -10 || true
+          set +e
+          probe_after=$(grep -rc --binary-files=text '#ua-mV' "$PROJECT_PATH/Assets" 2>/dev/null | grep -v ':0$' | head -20)
+          {
+            echo "== probe '#ua-mV' BEFORE normalising (count file) =="
+            echo "${probe_before:-none}"
+            echo "== probe '#ua-mV' AFTER normalising (count file) =="
+            echo "${probe_after:-none}"
+            echo "== assemblies named Assembly?CSharp =="
+            find "$PROJECT_PATH" -name 'Assembly?CSharp*.dll' -printf '%s %p\n' 2>/dev/null | head -20
+            echo "== game assembly heap line =="
+            grep -E "Assembly_CSharp\.dll:|SKIPPED" /tmp/diag/strheap.log | head -10
+          } > /tmp/diag/probe.log 2>&1
+          set -e
+          cat /tmp/diag/probe.log
           echo "--- strheap_fix (first 30 lines) ---"
           head -n 30 /tmp/diag/strheap.log || true
           echo "--- strheap_fix (summary) ---"
@@ -643,6 +652,20 @@ jobs:
             if [ -f "$f" ]; then tail -c 1500000 "$f" > "/tmp/diag/$(basename "$f")"; fi
           done
           find "$PROJECT_PATH/Logs" -name '*.log' -size -20M -exec cp {} /tmp/diag/ \; 2>/dev/null
+          {
+            echo "== assemblies named Assembly?CSharp (size, mtime, path) =="
+            find "$PROJECT_PATH" -name 'Assembly?CSharp*.dll' -printf '%s %TY-%Tm-%TdT%TH:%TM %p\n' 2>/dev/null | head -20
+            echo "== md5 of every copy =="
+            find "$PROJECT_PATH" -name 'Assembly?CSharp*.dll' -exec md5sum {} \; 2>/dev/null | head -20
+            echo "== does any copy still contain the obfuscated token? (count path) =="
+            find "$PROJECT_PATH" -name 'Assembly?CSharp*.dll' -exec grep -c --binary-files=text '#ua-mV' {} \; 2>/dev/null | head -20
+            echo "== token anywhere under Assets / Library / obj =="
+            for root in "$PROJECT_PATH/Assets" "$PROJECT_PATH/Library" "$PROJECT_PATH/obj"; do
+              [ -d "$root" ] || continue
+              grep -rc --include='*.dll' --binary-files=text '#ua-mV' "$root" 2>/dev/null | grep -v ':0$' | head -20
+            done
+          } > /tmp/diag/probe-after-build.log 2>&1
+          cat /tmp/diag/probe-after-build.log
           df -h / > /tmp/diag/disk.txt
           free -h > /tmp/diag/memory.txt 2>&1 || true
           df -h / >> /tmp/diag/memory.txt 2>&1 || true
