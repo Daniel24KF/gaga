@@ -266,22 +266,6 @@ jobs:
             && echo "::warning title=rename_plugins::reserved name still mentioned in the log"
           ls -la "$PROJECT_PATH/Assets/Plugins" 2>/dev/null | head -40 || true
 
-      - name: Repair illegal type references (UnityLinker blocker)
-        run: |
-          set +e
-          cp tools/asmfix/AsmFix.csproj.txt tools/asmfix/AsmFix.csproj
-          export DOTNET_ROOT="$HOME/.dotnet" PATH="$HOME/.dotnet:$HOME/.dotnet/tools:$PATH"
-          dotnet run --project tools/asmfix -c Release -- "$PROJECT_PATH/Assets/Plugins" \
-            > /tmp/diag/asmfix.log 2>&1
-          rc=$?
-          set -e
-          tail -n 30 /tmp/diag/asmfix.log || true
-          if [ $rc -ne 0 ]; then
-            echo "::warning title=AsmFix::tool failed (rc=$rc): $(tail -n 4 /tmp/diag/asmfix.log | tr '\n' ' ' | cut -c1-600)"
-          else
-            echo "::notice title=AsmFix::$(grep -m1 '^AsmFix:' /tmp/diag/asmfix.log || echo 'no summary line')"
-          fi
-
       - name: Verify reconstruction, inventory & disk (M0 gate)
         run: |
           test -f "$PROJECT_PATH/ProjectSettings/ProjectVersion.txt" || { echo "ERROR: no ProjectVersion.txt" >&2; exit 1; }
@@ -482,6 +466,28 @@ jobs:
           }
           CS
           wc -l "$PROJECT_PATH/Assets/Editor/AndroidBuild.cs"
+
+      - name: Repair illegal type references (UnityLinker blocker)
+        if: env.DRY_RUN != 'true'
+        run: |
+          set +e
+          cp tools/asmfix/AsmFix.csproj.txt tools/asmfix/AsmFix.csproj
+          export DOTNET_ROOT="$HOME/.dotnet" PATH="$HOME/.dotnet:$HOME/.dotnet/tools:$PATH"
+          MANAGED_DIR="$(dirname "$UNITY_EDITOR_PATH")/Data/Managed"
+          dotnet run --project tools/asmfix -c Release -- \
+            "$PROJECT_PATH/Assets/Plugins" "$MANAGED_DIR" "$MANAGED_DIR/UnityEngine" \
+            > /tmp/diag/asmfix.log 2>&1
+          rc=$?
+          set -e
+          echo "--- AsmFix output (first 40 lines) ---"
+          head -n 40 /tmp/diag/asmfix.log || true
+          echo "--- AsmFix output (last 10 lines) ---"
+          tail -n 10 /tmp/diag/asmfix.log || true
+          if [ $rc -ne 0 ]; then
+            echo "::warning title=AsmFix::tool failed (rc=$rc): $(tail -n 4 /tmp/diag/asmfix.log | tr '\n' ' ' | cut -c1-600)"
+          else
+            echo "::notice title=AsmFix::$(grep '^AsmFix: redirected' /tmp/diag/asmfix.log || echo 'no summary line')"
+          fi
 
       - name: Park Unity's exported built-in shader copies (shader compiler crash)
         if: env.DRY_RUN != 'true'

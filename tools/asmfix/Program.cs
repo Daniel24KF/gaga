@@ -34,6 +34,10 @@ const int logLimit = 25;
 int totalFixed = 0;
 int filesChanged = 0;
 int memberRefsLeft = 0;
+int nestedFixed = 0;
+
+string[] searchDirectories = args.Skip(1).Where(Directory.Exists).ToArray();
+Console.WriteLine($"AsmFix: plugins={directory} extraSearchDirs={string.Join(", ", searchDirectories)}");
 
 foreach (string dll in Directory.GetFiles(directory, "*.dll", SearchOption.TopDirectoryOnly))
 {
@@ -42,11 +46,19 @@ foreach (string dll in Directory.GetFiles(directory, "*.dll", SearchOption.TopDi
 
     try
     {
+        var resolver = new DefaultAssemblyResolver();
+        resolver.AddSearchDirectory(directory);
+        foreach (string searchDirectory in searchDirectories)
+        {
+            resolver.AddSearchDirectory(searchDirectory);
+        }
+
         assembly = AssemblyDefinition.ReadAssembly(dll, new ReaderParameters
         {
             ReadingMode = ReadingMode.Immediate,
             InMemory = true,
             ReadSymbols = false,
+            AssemblyResolver = resolver,
         });
 
         var junk = new List<TypeReference>();
@@ -57,19 +69,29 @@ foreach (string dll in Directory.GetFiles(directory, "*.dll", SearchOption.TopDi
                 continue;
             }
 
-            string scope = reference.Scope?.Name ?? string.Empty;
-            bool coreLibraryScope =
-                scope == "mscorlib" ||
-                scope == "System.Private.CoreLib" ||
-                scope == "netstandard" ||
-                scope == "System.Runtime";
+            // Only touch references that genuinely cannot be resolved: a real type that
+            // happens to live in this module or in a resolvable assembly must not change.
+            bool resolvable;
+            try
+            {
+                resolvable = reference.Resolve() is not null;
+            }
+            catch (Exception)
+            {
+                resolvable = false;
+            }
 
-            if (!coreLibraryScope && reference.DeclaringType is null)
+            if (resolvable)
             {
                 continue;
             }
 
+            string scope = reference.Scope?.Name ?? string.Empty;
             junk.Add(reference);
+            if (junk.Count <= logLimit)
+            {
+                Console.WriteLine($"  {fileName}: junk name='{reference.Name}' ns='{reference.Namespace}' scope='{scope}' nested={reference.DeclaringType?.FullName ?? "-"}");
+            }
         }
 
         if (junk.Count == 0)
@@ -79,12 +101,12 @@ foreach (string dll in Directory.GetFiles(directory, "*.dll", SearchOption.TopDi
 
         foreach (TypeReference reference in junk)
         {
-            if (totalFixed < logLimit)
+            if (reference.DeclaringType is not null)
             {
-                Console.WriteLine($"  {fileName}: {reference.FullName}  ->  System.Object");
+                reference.DeclaringType = null;
+                nestedFixed++;
             }
 
-            reference.DeclaringType = null;
             reference.Namespace = "System";
             reference.Name = "Object";
             totalFixed++;
@@ -108,7 +130,7 @@ foreach (string dll in Directory.GetFiles(directory, "*.dll", SearchOption.TopDi
         File.Delete(dll);
         File.Move(temporary, dll);
         filesChanged++;
-        Console.WriteLine($"  {fileName}: rewritten");
+        Console.WriteLine($"  {fileName}: rewritten ({junk.Count} reference(s))");
     }
     catch (Exception exception)
     {
@@ -117,7 +139,7 @@ foreach (string dll in Directory.GetFiles(directory, "*.dll", SearchOption.TopDi
     }
 }
 
-Console.WriteLine($"AsmFix: redirected {totalFixed} illegal type reference(s) in {filesChanged} file(s); {memberRefsLeft} illegal member reference(s) left untouched");
+Console.WriteLine($"AsmFix: redirected {totalFixed} illegal type reference(s) ({nestedFixed} were nested) in {filesChanged} file(s); {memberRefsLeft} illegal member reference(s) left untouched");
 return 0;
 
 static bool HasIllegalCharacters(string? name)

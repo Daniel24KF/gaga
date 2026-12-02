@@ -95,6 +95,9 @@ images do - so the build now runs under `xvfb-run -a -s "-screen 0 1280x1024x24"
 with `ulimit -n 65535`, and reports the last build stage so a repeat failure is pinpointed
 instead of guessed.
 
+| `46749490899` | M1 attempt 11 | **failed** | Mono + ARM64 does not exist: Unity accepts the setting but aborts with `UnityException: Target architecture not specified`, and a Mono build that succeeds only ever ships `lib/armeabi-v7a` (confirmed against Unity's own docs and a measured write-up). **ARM64 requires IL2CPP**, so Mono is not a way out. |
+| `46759172566` | M2 attempt 1 | **failed, two real findings** | (1) AssetRipper **rewrites** assemblies: 18 of 113 plugin DLLs differed from the archive bytes, so the pristine `Managed/*.dll` are now copied back before the build. Even with pristine bytes the same `Unresolved type reference` appears, so the bad references are in the shipped game binary, not exporter damage. (2) `AsmFix` never ran: Cecil could not resolve `UnityEngine.CoreModule` because the tool ran before Unity was installed. The step now runs after Unity setup and is given Unity's `Data/Managed` search directories, resolves before touching anything, and logs every reference it redirects. |
+
 ### Strategy change after `46680745755`: game code as DLL, not decompiled C#
 
 Unity resolves a `MonoBehaviour` in a precompiled assembly by
@@ -121,6 +124,18 @@ game code for ARM64 exactly like the shipped Windows build does.
 - [ ] **M2** — Android compatibility fixes (Windows-only plugins, shaders, compile errors)
 - [ ] **M3** — touch controls (patch legacy-Input scripts + runtime overlay)
 - [ ] **M4** — APK verified: ARM64 libs present, sane size, installs/launches as far as automation allows
+
+## GitHub credential incident (2026-12-01, resolved)
+
+`git push` and authenticated `gh` calls failed from ~23:34 UTC with
+`fatal: could not read Username for 'https://github.com'` / `Requires authentication`
+(the sandbox token had become a 24-character placeholder). The user reconnected GitHub in
+Arena; pushes work again.
+
+Side effect worth knowing: the sandbox was re-cloned during the outage, so the local `.git`
+had only `Initial commit`. The working tree survived intact and the branch was re-attached
+to the pushed tip `13b20a0` with `git reset --mixed`, keeping the newest files. No work was
+lost and no history was rewritten.
 
 ## Pending / Next Steps
 - [~] Reconstruct Unity `6000.0.67f1` project structure inside the runner (never committed, never published).
