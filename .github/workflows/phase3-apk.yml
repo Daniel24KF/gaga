@@ -18,6 +18,7 @@ name: Phase 3 - Reconstruct -> Android APK
 #          UNITY_USERNAME + UNITY_PASSWORD (same format as Dummywar).
 # Public repo: APK artifacts are publicly downloadable by design (accepted).
 # Retention: 7 days.
+# (pipeline revision marker - bumping it is what re-triggers a run from this branch)
 
 on:
   workflow_dispatch:
@@ -42,6 +43,7 @@ env:
   ANDROID_ARCH: arm64
   # -------------------------------------------------------------------------
   UNITY_ALLOW_SECURITY_ALERT: "1"
+  PIPELINE_REV: "asmgix-v3"
 
 jobs:
   apk:
