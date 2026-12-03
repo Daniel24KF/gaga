@@ -57,7 +57,7 @@ env:
   # AssetRipper's assets untouched.
   TEXTURE_PASS: "false"
   PNG_PASS: "false"
-  PIPELINE_REV: "mobile-v20"
+  PIPELINE_REV: "mobile-v21"
 
 jobs:
   apk:
@@ -192,9 +192,9 @@ jobs:
           python3 tools/android/find_deploy_gate.py \
             "$RUNNER_TEMP/cw_decompiled" "$RUNNER_TEMP/cw_extracted/Chickenwar_Data/Managed" \
             "$PROJECT_PATH" 2>&1 | tee /tmp/diag/deploy_gate.log | head -80
-          GATE=$(grep -m1 '^=== GATE at' /tmp/diag/deploy_gate.log | cut -c1-200)
-          NAV=$(grep -m1 '^NAVMESH' /tmp/diag/deploy_gate.log | cut -c1-300)
-          NAVD=$(grep -m1 '^NAVMESH DATA' /tmp/diag/deploy_gate.log | cut -c1-300)
+          GATE=$( (grep -m1 '^=== GATE at' /tmp/diag/deploy_gate.log || true) | cut -c1-200)
+          NAV=$( (grep -m1 '^NAVMESH' /tmp/diag/deploy_gate.log || true) | cut -c1-300)
+          NAVD=$( (grep -m1 '^NAVMESH DATA' /tmp/diag/deploy_gate.log || true) | cut -c1-300)
           echo "::notice title=Deploy gate::${GATE:-not found} ${NAV} ${NAVD}"
           set -e
 
@@ -396,7 +396,7 @@ jobs:
           python3 tools/android/find_deploy_gate.py \
             "$RUNNER_TEMP/cw_decompiled" "$RUNNER_TEMP/cw_extracted/Chickenwar_Data/Managed" \
             "$PROJECT_PATH" "$RUNNER_TEMP/cw_extracted" 2>&1 | tee /tmp/diag/deploy_gate2.log | tail -n 60
-          GATE2=$(grep -m1 '^GATE: ' /tmp/diag/deploy_gate2.log | cut -c1-300)
+          GATE2=$( (grep -m1 '^GATE: ' /tmp/diag/deploy_gate2.log || true) | cut -c1-300)
           NAVD=$(grep -m1 '^NAVMESH DATA' /tmp/diag/deploy_gate2.log | cut -c1-300)
           echo "::notice title=Deploy label::${GATE2:-none} ${NAVD}"
           set -e
@@ -852,11 +852,11 @@ jobs:
           echo "::notice title=APK built::$(grep -m1 'BUILD RESULT' /tmp/unity-build.log)"
           echo "--- texture/audio pass ---"
           grep -aE "TEXTURES:|AUDIO:" /tmp/unity-build.log | tail -n 8 || true
-          TEXTURE_SUMMARY=$(grep -a -m1 "TEXTURES: scanned" /tmp/unity-build.log | cut -c1-500)
+          TEXTURE_SUMMARY=$( (grep -a -m1 "TEXTURES: scanned" /tmp/unity-build.log || true) | cut -c1-500)
           echo "::notice title=Texture pass::${TEXTURE_SUMMARY:-no TEXTURES summary line in the log}"
 
       - name: Verify APK and report its ABIs
-        if: env.DRY_RUN != 'true'
+        if: always() && env.DRY_RUN != 'true'
         run: |
           APK=$(find "$PROJECT_PATH/build" -name '*.apk' -type f | head -n 1)
           [ -n "$APK" ] || { echo "ERROR: no APK produced" >&2; exit 1; }
@@ -877,9 +877,9 @@ jobs:
           # where the bytes actually are, by folder under assets/ and by file.
           unzip -l "$APK" > /tmp/diag/apk_zip.txt 2>/dev/null || true
           python3 tools/android/apk_breakdown.py /tmp/diag/apk_zip.txt --top 8 2>&1 | tee -a /tmp/diag/apk_breakdown.log || true
-          APK_FOLDERS=$(grep '^apk_breakdown: group' /tmp/diag/apk_breakdown.log 2>/dev/null | head -6 | sed 's/apk_breakdown: group *//' | tr '\n' '|')
+          APK_FOLDERS=$( (grep '^apk_breakdown: group' /tmp/diag/apk_breakdown.log 2>/dev/null || true) | head -6 | sed 's/apk_breakdown: group *//' | tr '\n' '|')
           echo "::notice title=APK payload folders::${APK_FOLDERS:0:800}"
-          APK_FILES=$(grep '^apk_breakdown: file' /tmp/diag/apk_breakdown.log 2>/dev/null | head -6 | sed 's/apk_breakdown: file *//' | tr '\n' '|')
+          APK_FILES=$( (grep '^apk_breakdown: file' /tmp/diag/apk_breakdown.log 2>/dev/null || true) | head -6 | sed 's/apk_breakdown: file *//' | tr '\n' '|')
           echo "::notice title=APK payload files::${APK_FILES:0:800}"
           ABIS=$(unzip -l "$APK" | awk -F'lib/' '/lib\//{print $2}' | cut -d/ -f1 | sort -u | tr '\n' ' ')
           echo "Native ABIs in APK: ${ABIS:-none}"
@@ -910,7 +910,7 @@ jobs:
           key: unity-project-${{ runner.os }}-${{ env.UNITY_VERSION }}-${{ env.ANDROID_ARCH }}-v2-${{ github.run_id }}
 
       - name: Upload APK artifact
-        if: env.DRY_RUN != 'true'
+        if: always() && env.DRY_RUN != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: chickenwar-apk-run${{ github.run_number }}
