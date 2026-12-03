@@ -50,7 +50,7 @@ env:
   # simply stays as it was.
   TEXTURE_MAX_SIZE: "2048"
   TEXTURE_BUDGET_SECONDS: "1800"
-  PIPELINE_REV: "mobile-v14"
+  PIPELINE_REV: "mobile-v15"
 
 jobs:
   apk:
@@ -466,7 +466,15 @@ jobs:
                       if (il2cpp)
                       {
                           PlayerSettings.stripEngineCode = true;
+                          // Release C++ for the device: the difference between a Debug and a
+                          // Release IL2CPP build on a phone is large and costs nothing.
+                          PlayerSettings.SetIl2CppCompilerConfiguration(
+                              NamedBuildTarget.Android, Il2CppCompilerConfiguration.Release);
                       }
+
+                      // Skinning on the GPU instead of the CPU: the vegetation-heavy scenes
+                      // are exactly where the main thread would otherwise stall.
+                      PlayerSettings.gpuSkinning = true;
 
                       // GLES3 only: Vulkan support doubles the shader variants that have to be
                       // compiled and the shader compiler is what crashed the editor in run
@@ -771,6 +779,15 @@ jobs:
           [ -n "$APK" ] || { echo "ERROR: no APK produced" >&2; exit 1; }
           ls -lh "$APK"
           echo "APK_PATH=$APK" >> "$GITHUB_ENV"
+
+          # Where the shipped bytes are. `unzip -l` on the finished APK is the only honest
+          # answer; the Unity "totalSize" figure counts uncompressed intermediates.
+          echo "--- APK composition (MB per top-level entry) ---"
+          unzip -l "$APK" 2>/dev/null | awk 'NR>3 && $4 != "" {split($4,a,"/"); s[a[1]]+=$1} END {for (k in s) printf "%8.1f MB %s\n", s[k]/1048576, k}' | sort -rn | head -8 || true
+          echo "--- APK largest entries ---"
+          unzip -l "$APK" 2>/dev/null | sort -k1,1 -rn | head -10 || true
+          APK_COMPOSITION=$(unzip -l "$APK" 2>/dev/null | awk 'NR>3 && $4 != "" {split($4,a,"/"); s[a[1]]+=$1} END {for (k in s) printf "%dM %s | ", s[k]/1048576, k}' | sort -rn | head -6 | tr -d '\n')
+          echo "::notice title=APK composition::${APK_COMPOSITION:0:900}"
           ABIS=$(unzip -l "$APK" | awk -F'lib/' '/lib\//{print $2}' | cut -d/ -f1 | sort -u | tr '\n' ' ')
           echo "Native ABIs in APK: ${ABIS:-none}"
           {
