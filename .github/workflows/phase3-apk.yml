@@ -57,7 +57,7 @@ env:
   # AssetRipper's assets untouched.
   TEXTURE_PASS: "false"
   PNG_PASS: "false"
-  PIPELINE_REV: "mobile-v21"
+  PIPELINE_REV: "mobile-v22"
 
 jobs:
   apk:
@@ -397,8 +397,25 @@ jobs:
             "$RUNNER_TEMP/cw_decompiled" "$RUNNER_TEMP/cw_extracted/Chickenwar_Data/Managed" \
             "$PROJECT_PATH" "$RUNNER_TEMP/cw_extracted" 2>&1 | tee /tmp/diag/deploy_gate2.log | tail -n 60
           GATE2=$( (grep -m1 '^GATE: ' /tmp/diag/deploy_gate2.log || true) | cut -c1-300)
-          NAVD=$(grep -m1 '^NAVMESH DATA' /tmp/diag/deploy_gate2.log | cut -c1-300)
-          echo "::notice title=Deploy label::${GATE2:-none} ${NAVD}"
+          NAVD2=$( (grep -m1 '^NAVMESH DATA' /tmp/diag/deploy_gate2.log || true) | cut -c1-300)
+          echo "::notice title=Deploy label::${GATE2:-none} ${NAVD2}"
+          set -e
+
+      - name: Trace the deploy label to its owner (M3)
+        run: |
+          set +e
+          python3 tools/android/find_deploy_controller.py "$RUNNER_TEMP/cw_decompiled" "$PROJECT_PATH" \
+            --limit 6 > /tmp/diag/deploy_controller.log 2>&1
+          wc -l /tmp/diag/deploy_controller.log
+          head -40 /tmp/diag/deploy_controller.log
+          python3 - > /tmp/diag/trace_cmds.txt <<'CHUNKS'
+          log = open('/tmp/diag/deploy_controller.log', errors='replace').read()
+          chunk = 1400
+          for index in range(0, min(len(log), chunk * 4), chunk):
+              piece = log[index:index + chunk].replace('%', '%25').replace('\r', '').replace('\n', '%0A')
+              print(f"::notice title=Deploy trace {index // chunk + 1}::{piece}")
+          CHUNKS
+          cat /tmp/diag/trace_cmds.txt
           set -e
 
       - name: Install Unity and Android support
