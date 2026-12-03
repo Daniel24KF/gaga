@@ -7,7 +7,7 @@ question is not about touch input at all - it is "which condition never becomes 
 Guessing at that cost a build cycle, so instead the pipeline decompiles the game's own
 assembly and prints the method that owns the string on the screen.
 
-usage: find_deploy_gate.py <decompiled-dir> <managed-dll-dir> [--context 45]
+usage: find_deploy_gate.py <decompiled-dir> <managed-dll-dir> [project-dir] [extracted-dir]
 Prints, bounded, for the human-readable notice:
   * the file and enclosing method containing "Preparing routes";
   * which assembly holds the phrase, if the decompiled tree does not;
@@ -66,6 +66,10 @@ def main(argv: list[str]) -> int:
 
     root = argv[1]
     managed = argv[2]
+    # Run 47107942248 came back empty for "Preparing routes" in the code, which means the
+    # label is not a compiled literal: it lives in a text asset (localisation table, JSON,
+    # CSV) or is assembled at runtime. So the search covers both, and the bare words as well
+    # as the phrase.
     needle = "Preparing routes"
     found = False
 
@@ -89,6 +93,24 @@ def main(argv: list[str]) -> int:
             break
         if found:
             break
+
+    if not found:
+        for base, _, files in os.walk(root):
+            for name in files:
+                if not name.endswith(".cs"):
+                    continue
+                path = os.path.join(base, name)
+                try:
+                    with open(path, encoding="utf-8", errors="replace") as handle:
+                        text = handle.read()
+                except OSError:
+                    continue
+                if "Preparing" in text or "routes" in text.lower():
+                    print(f"GATE: partial match in {os.path.relpath(path, root)}")
+                    found_partial = text.find("Preparing")
+                    if found_partial >= 0:
+                        print(method_around(text, found_partial, 30))
+                    break
 
     if not found:
         print(f"GATE: '{needle}' not in the decompiled tree, searching assemblies")
@@ -123,8 +145,42 @@ def main(argv: list[str]) -> int:
 
     print("NAVMESH: " + " ".join(f"{marker}={count}" for marker, count in totals.items()))
 
-    # Navigation data in the reconstructed project is what a route generator would consume.
     project = argv[3] if len(argv) > 3 else None
+    extracted = argv[4] if len(argv) > 4 else None
+
+    # Text assets: a label this prominent is usually localised, which is invisible to a
+    # search of compiled code.
+    if project and os.path.isdir(project):
+        hits = 0
+        for base, _, files in os.walk(project):
+            for name in files:
+                if not name.endswith((".csv", ".json", ".txt", ".bytes", ".xml", ".asset")):
+                    continue
+                path = os.path.join(base, name)
+                try:
+                    with open(path, encoding="utf-8", errors="replace") as handle:
+                        blob = handle.read(400000)
+                except OSError:
+                    continue
+                if "Preparing" in blob and "route" in blob.lower():
+                    print(f"GATE: text asset {os.path.relpath(path, project)}")
+                    index = blob.find("Preparing")
+                    print(blob[max(0, index - 200):index + 200].replace("\n", " "))
+                    hits += 1
+                    if hits > 3:
+                        break
+
+    if extracted and os.path.isdir(extracted):
+        try:
+            result = subprocess.run(
+                ["grep", "-rl", "--include=*", "-I", "Preparing routes", extracted],
+                capture_output=True, text=True, timeout=120)
+            for line in result.stdout.splitlines()[:5]:
+                print(f"GATE: raw file {line}")
+        except (OSError, subprocess.SubprocessError) as exception:
+            print(f"GATE: raw scan failed: {exception}")
+
+    # Navigation data in the reconstructed project is what a route generator would consume.
     if project and os.path.isdir(project):
         navmesh_assets = 0
         navmesh_scenes = 0
