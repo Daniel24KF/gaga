@@ -57,7 +57,7 @@ env:
   # AssetRipper's assets untouched.
   TEXTURE_PASS: "false"
   PNG_PASS: "false"
-  PIPELINE_REV: "mobile-v19"
+  PIPELINE_REV: "mobile-v20"
 
 jobs:
   apk:
@@ -390,6 +390,17 @@ jobs:
           echo "### M0 PASSED - reconstruction + disk verified" >> "$GITHUB_STEP_SUMMARY"
 
       # ---- proven Dummywar step (only cache-installation added) ----------
+      - name: Locate the deploy label after export (M3)
+        run: |
+          set +e
+          python3 tools/android/find_deploy_gate.py \
+            "$RUNNER_TEMP/cw_decompiled" "$RUNNER_TEMP/cw_extracted/Chickenwar_Data/Managed" \
+            "$PROJECT_PATH" "$RUNNER_TEMP/cw_extracted" 2>&1 | tee /tmp/diag/deploy_gate2.log | tail -n 60
+          GATE2=$(grep -m1 '^GATE: ' /tmp/diag/deploy_gate2.log | cut -c1-300)
+          NAVD=$(grep -m1 '^NAVMESH DATA' /tmp/diag/deploy_gate2.log | cut -c1-300)
+          echo "::notice title=Deploy label::${GATE2:-none} ${NAVD}"
+          set -e
+
       - name: Install Unity and Android support
         if: env.DRY_RUN != 'true'
         id: unity
