@@ -50,7 +50,7 @@ env:
   # simply stays as it was.
   TEXTURE_MAX_SIZE: "2048"
   TEXTURE_BUDGET_SECONDS: "1800"
-  PIPELINE_REV: "mobile-v13"
+  PIPELINE_REV: "mobile-v14"
 
 jobs:
   apk:
@@ -726,6 +726,18 @@ jobs:
           sudo apt-get install -y -qq xvfb libgl1 libglu1-mesa libxi6 >/dev/null 2>&1 || true
           echo "xvfb-run: $(command -v xvfb-run || echo MISSING)"
 
+          # Where the 9 GB actually is. Needed to size the compression pass honestly, and
+          # surfaced as an annotation because job logs are not reachable from the workspace.
+          echo "--- project composition (bytes per extension, top 10) ---"
+          find "$PROJECT_PATH/Assets" -type f -printf '%s %f\n' 2>/dev/null \
+            | awk '{n=split($2,a,"."); e=(n>1?a[n]:"none"); s[e]+=$1} END {for (e in s) printf "%12d %s\n", s[e], e}' \
+            | sort -rn | head -10 || true
+          echo "--- largest 10 files ---"
+          find "$PROJECT_PATH/Assets" -type f -printf '%s %p\n' 2>/dev/null | sort -rn | head -10 || true
+          COMPOSITION=$(find "$PROJECT_PATH/Assets" -type f -printf '%s %f\n' 2>/dev/null \
+            | awk '{n=split($2,a,"."); e=(n>1?a[n]:"none"); s[e]+=$1} END {for (e in s) printf "%dM %s | ", s[e]/1048576, e}' | sort -rn | head -6 | tr -d '\n')
+          echo "::notice title=Project composition::${COMPOSITION:0:900}"
+
           UNITY_ARGS=(-batchmode -quit
             -projectPath "$GITHUB_WORKSPACE/$PROJECT_PATH"
             -buildTarget Android
@@ -747,6 +759,10 @@ jobs:
             exit 1
           fi
           echo "::notice title=APK built::$(grep -m1 'BUILD RESULT' /tmp/unity-build.log)"
+          echo "--- texture/audio pass ---"
+          grep -aE "TEXTURES:|AUDIO:" /tmp/unity-build.log | tail -n 8 || true
+          TEXTURE_SUMMARY=$(grep -a -m1 "TEXTURES: scanned" /tmp/unity-build.log | cut -c1-500)
+          echo "::notice title=Texture pass::${TEXTURE_SUMMARY:-no TEXTURES summary line in the log}"
 
       - name: Verify APK and report its ABIs
         if: env.DRY_RUN != 'true'

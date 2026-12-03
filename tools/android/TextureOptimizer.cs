@@ -32,7 +32,6 @@ public static class TextureOptimizer
         int skipped = 0;
         Stopwatch watch = Stopwatch.StartNew();
 
-        AssetDatabase.StartAssetEditing();
         try
         {
             foreach (string guid in guids)
@@ -95,8 +94,17 @@ public static class TextureOptimizer
 
                 if (dirty)
                 {
+                    // SaveAndReimport must run outside StartAssetEditing, otherwise batch mode
+                    // defers it and the settings never reach the importer (run 47027429882
+                    // produced an APK the same size as before because of exactly that).
                     importer.SaveAndReimport();
                     changed++;
+                }
+
+                if (changed % 250 == 0 && changed > 0)
+                {
+                    UnityEngine.Debug.Log("TEXTURES: " + changed + " reimported, "
+                        + watch.Elapsed.TotalSeconds.ToString("0") + "s elapsed");
                 }
 
                 if (changed % 200 == 0 && watch.Elapsed.TotalSeconds > budgetSeconds)
@@ -109,13 +117,88 @@ public static class TextureOptimizer
         }
         finally
         {
-            AssetDatabase.StopAssetEditing();
             AssetDatabase.Refresh();
             watch.Stop();
         }
 
+        string verify = VerifyOneTexture();
         UnityEngine.Debug.Log("TEXTURES: scanned=" + scanned + " changed=" + changed + " excluded="
-            + skipped + " maxSize=" + maxSize + " elapsed=" + watch.Elapsed.TotalSeconds.ToString("0.0") + "s");
+            + skipped + " maxSize=" + maxSize + " elapsed=" + watch.Elapsed.TotalSeconds.ToString("0.0")
+            + "s verify=" + verify);
+
+        int audioChanged = OptimizeAudio(budgetSeconds, (int)watch.Elapsed.TotalSeconds);
+        UnityEngine.Debug.Log("AUDIO: changed=" + audioChanged + " total="
+            + (watch.Elapsed.TotalSeconds + 0).ToString("0") + "s");
+    }
+
+    private static string VerifyOneTexture()
+    {
+        string[] guids = AssetDatabase.FindAssets("t:Texture2D", new[] { "Assets" });
+        foreach (string guid in guids)
+        {
+            string path = AssetDatabase.GUIDToAssetPath(guid);
+            if (string.IsNullOrEmpty(path) || IsExcluded(path))
+            {
+                continue;
+            }
+
+            TextureImporter importer = AssetImporter.GetAtPath(path) as TextureImporter;
+            if (importer == null)
+            {
+                continue;
+            }
+
+            TextureImporterPlatformSettings android = importer.GetPlatformTextureSettings("Android");
+            return (android.overridden && android.format == TextureImporterFormat.ETC2_RGBA8)
+                ? "ok:" + path
+                : "FAILED:" + path + ":" + android.format;
+        }
+
+        return "no-textures";
+    }
+
+    private static int OptimizeAudio(int budgetSeconds, int alreadySpent)
+    {
+        if (alreadySpent >= budgetSeconds)
+        {
+            return 0;
+        }
+
+        string[] guids = AssetDatabase.FindAssets("t:AudioClip", new[] { "Assets" });
+        Stopwatch watch = Stopwatch.StartNew();
+        int changed = 0;
+
+        foreach (string guid in guids)
+        {
+            if (alreadySpent + watch.Elapsed.TotalSeconds > budgetSeconds)
+            {
+                UnityEngine.Debug.LogWarning("AUDIO: time budget reached after " + changed + " clips");
+                break;
+            }
+
+            string path = AssetDatabase.GUIDToAssetPath(guid);
+            AudioImporter importer = AssetImporter.GetAtPath(path) as AudioImporter;
+            if (importer == null)
+            {
+                continue;
+            }
+
+            AudioImporterSampleSettings settings = importer.defaultSampleSettings;
+            if (settings.compressionFormat == AudioCompressionFormat.Vorbis
+                && settings.loadType == AudioClipLoadType.CompressedInMemory)
+            {
+                continue;
+            }
+
+            settings.loadType = AudioClipLoadType.CompressedInMemory;
+            settings.compressionFormat = AudioCompressionFormat.Vorbis;
+            settings.quality = 0.7f;
+            importer.defaultSampleSettings = settings;
+            importer.SaveAndReimport();
+            changed++;
+        }
+
+        return changed;
     }
 
     private static bool IsExcluded(string path)
