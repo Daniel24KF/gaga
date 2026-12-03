@@ -185,8 +185,41 @@ public class ChickenwarTouchControls : MonoBehaviour
         Application.targetFrameRate = 60;
         QualitySettings.vSyncCount = 0;
         Screen.sleepTimeout = SleepTimeout.NeverSleep;
+        EnterImmersive();
 
         ApplyPreset(_preset, false);
+    }
+
+    // The screenshot showed Android's shade pulled down over the game: a look-swipe that
+    // starts on the top edge belongs to the system, not to us. Immersive mode removes the
+    // strip that accepts those swipes, so the camera keeps the whole screen.
+    private static void EnterImmersive()
+    {
+        if (Application.platform != RuntimePlatform.Android)
+        {
+            return;
+        }
+
+        try
+        {
+            using (AndroidJavaClass player = new AndroidJavaClass("com.unity3d.player.UnityPlayer"))
+            using (AndroidJavaObject activity = player.GetStatic<AndroidJavaObject>("currentActivity"))
+            using (AndroidJavaObject window = activity.Call<AndroidJavaObject>("getWindow"))
+            {
+                AndroidJavaObject decor = window.Call<AndroidJavaObject>("getDecorView");
+                activity.Call("runOnUiThread", new AndroidJavaRunnable(() =>
+                {
+                    // SYSTEM_UI_FLAG_FULLSCREEN | HIDE_NAVIGATION | LAYOUT_FULLSCREEN
+                    // | LAYOUT_STABLE | IMMERSIVE_STICKY
+                    decor.Call("setSystemUiVisibility", 0x00000004 | 0x00000002 | 0x00000400
+                        | 0x00000100 | 0x00001000);
+                }));
+            }
+        }
+        catch (System.Exception exception)
+        {
+            Debug.LogWarning("CHICKENWAR immersive mode unavailable: " + exception.Message);
+        }
     }
 
     private void Update()
@@ -296,7 +329,8 @@ public class ChickenwarTouchControls : MonoBehaviour
 
             string upper = label.ToUpperInvariant();
             if (upper.Contains("DEPLOY") || upper.Contains("MAIN MENU") || upper.Contains("SETTINGS")
-                || upper.Contains("LOADOUT") || upper.Contains("DEPLOYMENT"))
+                || upper.Contains("LOADOUT") || upper.Contains("DEPLOYMENT") || upper.Contains("BACK")
+                || upper.Contains("SELECT") || upper.Contains("EQUIPPED") || upper.Contains("SECONDARY"))
             {
                 _menuActive = true;
             }
@@ -308,10 +342,10 @@ public class ChickenwarTouchControls : MonoBehaviour
             }
         }
 
-        // A label is an explicit menu word, so it decides on its own. Counting buttons is a
-        // weaker hint - a busy HUD can have several - so it only counts when the game has
-        // also handed the cursor back, which is what a menu does.
-        if (_menuButtons >= 3 && Cursor.lockState != CursorLockMode.Locked)
+        // A grid of cards is a menu even when none of its labels is a word we know. The old
+        // rule also required an unlocked cursor, which excluded every screen that drives its
+        // own hover cursor - all of them, in practice.
+        if (_menuButtons >= 3)
         {
             _menuActive = true;
         }
@@ -703,7 +737,9 @@ public class ChickenwarTouchControls : MonoBehaviour
 
         string upper = label.ToUpperInvariant();
         return upper.Contains("DEPLOY") || upper.Contains("MAIN MENU") || upper.Contains("SETTINGS")
-               || upper.Contains("LOADOUT") || upper.Contains("BACK") || upper.Contains("RESUME");
+               || upper.Contains("LOADOUT") || upper.Contains("BACK") || upper.Contains("RESUME")
+               || upper.Contains("SELECT") || upper.Contains("EQUIPPED") || upper.Contains("OPTIONS")
+               || upper.Contains("QUIT") || upper.Contains("CHANGE");
     }
 
     // ---------------------------------------------------------------------------- touches
@@ -826,15 +862,16 @@ public class ChickenwarTouchControls : MonoBehaviour
         // A finger on the game's own UI is never ours. This is what keeps DEPLOY tappable
         // even if menu detection is briefly wrong: the question asked here is "is there a
         // button under this finger", not "do we think a menu is open".
+        // Unconditional on purpose. Asking "is there a control under this finger" is always
+        // safe - if the answer is yes the game wants that tap - whereas asking "do I think a
+        // menu is open" was wrong on the weapon screen, where the labels are SELECT / BACK /
+        // Equipped and nothing the gate recognised, so every card tap was stolen.
         Selectable under = UiUnder(screen);
         if (under != null)
         {
-            if (_menuActive || IsMenuWord(LabelOf(under.gameObject)))
-            {
-                _uiTouch = id;
-                _uiPosition = screen;
-                return Role.Ui;
-            }
+            _uiTouch = id;
+            _uiPosition = screen;
+            return Role.Ui;
         }
 
         if (!_menuActive && !_hidden)
@@ -1434,6 +1471,38 @@ public class ChickenwarDiagnostics : MonoBehaviour
         }
 
         _lines.Enqueue(System.DateTime.UtcNow.ToString("HH:mm:ss") + " " + line);
+    }
+
+    // The screenshot showed Android's shade pulled down over the game: a look-swipe that
+    // starts on the top edge belongs to the system, not to us. Immersive mode removes the
+    // strip that accepts those swipes, so the camera keeps the whole screen.
+    private static void EnterImmersive()
+    {
+        if (Application.platform != RuntimePlatform.Android)
+        {
+            return;
+        }
+
+        try
+        {
+            using (AndroidJavaClass player = new AndroidJavaClass("com.unity3d.player.UnityPlayer"))
+            using (AndroidJavaObject activity = player.GetStatic<AndroidJavaObject>("currentActivity"))
+            using (AndroidJavaObject window = activity.Call<AndroidJavaObject>("getWindow"))
+            {
+                AndroidJavaObject decor = window.Call<AndroidJavaObject>("getDecorView");
+                activity.Call("runOnUiThread", new AndroidJavaRunnable(() =>
+                {
+                    // SYSTEM_UI_FLAG_FULLSCREEN | HIDE_NAVIGATION | LAYOUT_FULLSCREEN
+                    // | LAYOUT_STABLE | IMMERSIVE_STICKY
+                    decor.Call("setSystemUiVisibility", 0x00000004 | 0x00000002 | 0x00000400
+                        | 0x00000100 | 0x00001000);
+                }));
+            }
+        }
+        catch (System.Exception exception)
+        {
+            Debug.LogWarning("CHICKENWAR immersive mode unavailable: " + exception.Message);
+        }
     }
 
     private void Update()
