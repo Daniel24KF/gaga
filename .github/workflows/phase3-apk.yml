@@ -50,7 +50,7 @@ env:
   # simply stays as it was.
   TEXTURE_MAX_SIZE: "2048"
   TEXTURE_BUDGET_SECONDS: "1800"
-  PIPELINE_REV: "mobile-v17"
+  PIPELINE_REV: "mobile-v18"
 
 jobs:
   apk:
@@ -178,6 +178,18 @@ jobs:
             -o "$RUNNER_TEMP/cw_decompiled" \
             "$RUNNER_TEMP/cw_extracted/Chickenwar_Data/Managed/Assembly-CSharp.dll"
           echo "decompiled .cs files: $(find "$RUNNER_TEMP/cw_decompiled" -name '*.cs' | wc -l)"
+
+      - name: Find the deployment gate in the game's own code (M3)
+        run: |
+          set +e
+          python3 tools/android/find_deploy_gate.py \
+            "$RUNNER_TEMP/cw_decompiled" "$RUNNER_TEMP/cw_extracted/Chickenwar_Data/Managed" \
+            "$PROJECT_PATH" 2>&1 | tee /tmp/diag/deploy_gate.log | head -80
+          GATE=$(grep -m1 '^=== GATE at' /tmp/diag/deploy_gate.log | cut -c1-200)
+          NAV=$(grep -m1 '^NAVMESH' /tmp/diag/deploy_gate.log | cut -c1-300)
+          NAVD=$(grep -m1 '^NAVMESH DATA' /tmp/diag/deploy_gate.log | cut -c1-300)
+          echo "::notice title=Deploy gate::${GATE:-not found} ${NAV} ${NAVD}"
+          set -e
 
       - name: Download AssetRipper
         env:
