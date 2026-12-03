@@ -168,6 +168,7 @@ public class ChickenwarTouchControls : MonoBehaviour
         GameObject host = new GameObject("ChickenwarTouchControls");
         Object.DontDestroyOnLoad(host);
         _instance = host.AddComponent<ChickenwarTouchControls>();
+        host.AddComponent<ChickenwarDiagnostics>();
         Debug.Log("CHICKENWAR mobile layer: booted");
     }
 
@@ -1334,5 +1335,335 @@ public class ChickenwarTouchControls : MonoBehaviour
         }
 
         return false;
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// CHICKENWAR diagnostics
+// ---------------------------------------------------------------------------------------
+// Written because the deployment screen stays greyed with "Preparing routes..." on screen.
+// A greyed button is the game refusing the interaction, not the touch layer losing it, so
+// the answer has to come from inside the running game. There is no adb here, so the game
+// reports on itself:
+//
+//   * every Unity log message and exception is kept in a ring buffer;
+//   * the buffer is flushed to persistentDataPath/chickenwar-diag.txt (a file the phone's
+//     file manager can reach) so nothing has to be reproduced;
+//   * a three-finger tap anywhere shows the last messages on screen, which is enough to
+//     photograph;
+//   * while that overlay is up, objects whose type name mentions Deploy/Route/Generat are
+//     probed once a second: their Button.interactable state and boolean fields are printed,
+//     which is what tells us whether a flag never flips or a coroutine died.
+//
+// It is dormant with the rest of the layer on a real keyboard/mouse, and every path is
+// wrapped so a diagnostic failure can never break the game.
+public class ChickenwarDiagnostics : MonoBehaviour
+{
+    private const int Capacity = 400;
+    private const float FlushInterval = 5f;
+
+    private readonly Queue<string> _lines = new Queue<string>(Capacity);
+    private readonly List<string> _probes = new List<string>();
+
+    private int _exceptions;
+    private string _lastException = string.Empty;
+    private string _scene = string.Empty;
+    private float _flushAt;
+    private float _probeAt;
+    private float _tripleTapAt = -1f;
+    private bool _visible;
+    private bool _dormant;
+    private int _fps;
+    private int _frames;
+    private float _fpsAt;
+
+    private void Awake()
+    {
+        try
+        {
+            Application.logMessageReceived += OnLog;
+            _scene = UnityEngine.SceneManagement.SceneManager.GetActiveScene().name;
+            Append("DIAG: booted, scene=" + _scene + ", device=" + SystemInfo.deviceModel
+                   + ", gfx=" + SystemInfo.graphicsDeviceType + ", api=" + SystemInfo.graphicsDeviceVersion);
+            Flush();
+        }
+        catch (System.Exception exception)
+        {
+            _dormant = true;
+            Debug.LogError("CHICKENWAR diagnostics disabled: " + exception);
+        }
+    }
+
+    private void OnDestroy()
+    {
+        try
+        {
+            Application.logMessageReceived -= OnLog;
+        }
+        catch
+        {
+            // shutting down
+        }
+    }
+
+    private void OnLog(string message, string stack, LogType type)
+    {
+        if (_dormant)
+        {
+            return;
+        }
+
+        if (type == LogType.Exception || type == LogType.Error)
+        {
+            _exceptions++;
+            _lastException = message;
+        }
+
+        Append("[" + type + "] " + message);
+        if (type == LogType.Exception && !string.IsNullOrEmpty(stack))
+        {
+            Append(stack.Length > 600 ? stack.Substring(0, 600) : stack);
+        }
+    }
+
+    private void Append(string line)
+    {
+        if (_lines.Count >= Capacity)
+        {
+            _lines.Dequeue();
+        }
+
+        _lines.Enqueue(System.DateTime.UtcNow.ToString("HH:mm:ss") + " " + line);
+    }
+
+    private void Update()
+    {
+        if (_dormant)
+        {
+            return;
+        }
+
+        try
+        {
+            _frames++;
+            if (Time.unscaledTime > _fpsAt)
+            {
+                _fps = Mathf.RoundToInt(_frames / Mathf.Max(0.001f, Time.unscaledTime - _fpsAt));
+                _frames = 0;
+                _fpsAt = Time.unscaledTime;
+            }
+
+            string scene = UnityEngine.SceneManagement.SceneManager.GetActiveScene().name;
+            if (scene != _scene)
+            {
+                _scene = scene;
+                Append("DIAG: scene -> " + scene);
+            }
+
+            DetectThreeFingers();
+
+            if (Time.unscaledTime > _flushAt)
+            {
+                _flushAt = Time.unscaledTime + FlushInterval;
+                Flush();
+            }
+
+            if (_visible && Time.unscaledTime > _probeAt)
+            {
+                _probeAt = Time.unscaledTime + 1f;
+                Probe();
+            }
+        }
+        catch (System.Exception exception)
+        {
+            _dormant = true;
+            Debug.LogError("CHICKENWAR diagnostics disabled: " + exception);
+        }
+    }
+
+    private void DetectThreeFingers()
+    {
+        var touchscreen = UnityEngine.InputSystem.Touchscreen.current;
+        if (touchscreen == null)
+        {
+            return;
+        }
+
+        int pressed = 0;
+        for (int index = 0; index < touchscreen.touches.Count; index++)
+        {
+            if (touchscreen.touches[index].press.isPressed)
+            {
+                pressed++;
+            }
+        }
+
+        if (pressed < 3)
+        {
+            _tripleTapAt = -1f;
+            return;
+        }
+
+        if (_tripleTapAt < 0f)
+        {
+            _tripleTapAt = Time.unscaledTime;
+        }
+        else if (Time.unscaledTime - _tripleTapAt > 0.6f)
+        {
+            _visible = !_visible;
+            _tripleTapAt = -1f;
+            Append("DIAG: overlay " + (_visible ? "shown" : "hidden"));
+        }
+    }
+
+    private void Probe()
+    {
+        _probes.Clear();
+        _probes.Add("scene=" + _scene + "  fps=" + _fps + "  exceptions=" + _exceptions);
+        _probes.Add("target=" + Application.targetFrameRate + "  shadows=" + QualitySettings.shadows
+                    + "  lod=" + QualitySettings.lodBias.ToString("0.0")
+                    + "  vsync=" + QualitySettings.vSyncCount);
+
+        if (!string.IsNullOrEmpty(_lastException))
+        {
+            _probes.Add("last: " + (_lastException.Length > 160 ? _lastException.Substring(0, 160) : _lastException));
+        }
+
+        try
+        {
+            UnityEngine.UI.Button[] buttons = Resources.FindObjectsOfTypeAll<UnityEngine.UI.Button>();
+            for (int index = 0; index < buttons.Length; index++)
+            {
+                UnityEngine.UI.Button button = buttons[index];
+                if (button == null || !button.isActiveAndEnabled)
+                {
+                    continue;
+                }
+
+                if (!button.interactable)
+                {
+                    string label = Label(button.gameObject);
+                    _probes.Add("disabled button: " + (string.IsNullOrEmpty(label) ? button.name : label));
+                }
+            }
+
+            MonoBehaviour[] behaviours = Resources.FindObjectsOfTypeAll<MonoBehaviour>();
+            for (int index = 0; index < behaviours.Length; index++)
+            {
+                MonoBehaviour behaviour = behaviours[index];
+                if (behaviour == null || !behaviour.isActiveAndEnabled)
+                {
+                    continue;
+                }
+
+                string type = behaviour.GetType().Name;
+                bool interesting = type.IndexOf("Deploy", System.StringComparison.OrdinalIgnoreCase) >= 0
+                                   || type.IndexOf("Route", System.StringComparison.OrdinalIgnoreCase) >= 0
+                                   || type.IndexOf("Generat", System.StringComparison.OrdinalIgnoreCase) >= 0
+                                   || type.IndexOf("Loadout", System.StringComparison.OrdinalIgnoreCase) >= 0;
+                if (!interesting)
+                {
+                    continue;
+                }
+
+                System.Text.StringBuilder line = new System.Text.StringBuilder(type).Append(':');
+                System.Reflection.FieldInfo[] fields = behaviour.GetType().GetFields(
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public
+                    | System.Reflection.BindingFlags.NonPublic);
+                for (int field = 0; field < fields.Length && line.Length < 220; field++)
+                {
+                    System.Reflection.FieldInfo info = fields[field];
+                    if (info.FieldType != typeof(bool) && info.FieldType != typeof(int)
+                        && info.FieldType != typeof(float) && info.FieldType != typeof(string))
+                    {
+                        continue;
+                    }
+
+                    object value = null;
+                    try
+                    {
+                        value = info.GetValue(behaviour);
+                    }
+                    catch
+                    {
+                        continue;
+                    }
+
+                    line.Append(' ').Append(info.Name).Append('=').Append(value ?? "null");
+                }
+
+                _probes.Add(line.ToString());
+                if (_probes.Count > 14)
+                {
+                    break;
+                }
+            }
+        }
+        catch (System.Exception exception)
+        {
+            _probes.Add("probe failed: " + exception.GetType().Name);
+        }
+
+        Append("DIAG probe: " + string.Join(" | ", _probes.ToArray()));
+    }
+
+    private static string Label(GameObject owner)
+    {
+        UnityEngine.UI.Text text = owner.GetComponentInChildren<UnityEngine.UI.Text>();
+        return text != null ? text.text : null;
+    }
+
+    private void Flush()
+    {
+        try
+        {
+            System.Text.StringBuilder builder = new System.Text.StringBuilder(_lines.Count * 64 + 256);
+            builder.AppendLine("CHICKENWAR diagnostics");
+            builder.AppendLine("scene=" + _scene + " exceptions=" + _exceptions);
+            builder.AppendLine("--- log ---");
+            foreach (string line in _lines)
+            {
+                builder.AppendLine(line);
+            }
+
+            System.IO.File.WriteAllText(System.IO.Path.Combine(Application.persistentDataPath,
+                "chickenwar-diag.txt"), builder.ToString());
+        }
+        catch (System.Exception exception)
+        {
+            Debug.LogWarning("CHICKENWAR diagnostics flush failed: " + exception.Message);
+        }
+    }
+
+    private void OnGUI()
+    {
+        if (!_visible || _dormant)
+        {
+            return;
+        }
+
+        float width = Screen.width * 0.62f;
+        float height = Screen.height * 0.42f;
+        GUI.color = new Color(0f, 0f, 0f, 0.82f);
+        GUI.DrawTexture(new Rect(8f, 8f, width, height), Texture2D.whiteTexture);
+        GUI.color = Color.white;
+
+        GUIStyle style = new GUIStyle(GUI.skin.label)
+        {
+            fontSize = Mathf.Max(9, Mathf.RoundToInt(Screen.height * 0.011f)),
+            wordWrap = true,
+            alignment = TextAnchor.UpperLeft,
+        };
+        style.normal.textColor = new Color(0.85f, 1f, 0.85f);
+
+        System.Text.StringBuilder text = new System.Text.StringBuilder();
+        for (int index = 0; index < _probes.Count; index++)
+        {
+            text.AppendLine(_probes[index]);
+        }
+
+        text.AppendLine("--- file: " + System.IO.Path.Combine(Application.persistentDataPath, "chickenwar-diag.txt"));
+        GUI.Label(new Rect(16f, 12f, width - 16f, height - 16f), text.ToString(), style);
+        GUI.color = Color.white;
     }
 }
