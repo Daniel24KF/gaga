@@ -50,7 +50,7 @@ env:
   # simply stays as it was.
   TEXTURE_MAX_SIZE: "2048"
   TEXTURE_BUDGET_SECONDS: "1800"
-  PIPELINE_REV: "mobile-v15"
+  PIPELINE_REV: "mobile-v16"
 
 jobs:
   apk:
@@ -704,6 +704,21 @@ jobs:
           key: unity-project-${{ runner.os }}-${{ env.UNITY_VERSION }}-${{ env.ANDROID_ARCH }}-v2-${{ github.run_id }}
           restore-keys: |
             unity-project-${{ runner.os }}-${{ env.UNITY_VERSION }}-${{ env.ANDROID_ARCH }}-v2-
+
+      - name: Shrink the PNG payload (M4, 96 % of the APK lives in assets/)
+        if: env.DRY_RUN != 'true'
+        run: |
+          set +e
+          python3 -m pip install --quiet --break-system-packages pillow 2>&1 | tail -2
+          python3 tools/android/png_shrink.py "$PROJECT_PATH/Assets" \
+            --max 2048 --budget 1200 2>&1 | tee /tmp/diag/png_shrink.log | tail -n 20
+          rc=$?
+          set -e
+          if [ $rc -ne 0 ]; then
+            echo "::warning title=png_shrink::exited rc=$rc (continuing with the original PNGs)"
+          else
+            echo "::notice title=PNG payload::$(grep -m1 '^png_shrink: scanned=' /tmp/diag/png_shrink.log | cut -c1-400)"
+          fi
 
       - name: Build Android APK on host
         if: env.DRY_RUN != 'true'
