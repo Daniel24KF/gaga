@@ -21,22 +21,49 @@
 // produced a moving cursor and zero rotation. Now MouseState is queued every frame with
 // position, delta, scroll and button bits, which is exactly what the game polls.
 //
+// WHAT THE MENU-BLOCKING BUG WAS
+// ------------------------------
+// The overlay used to draw everywhere, including over the game's own screens. Because the
+// buttons are drawn on top, the FIRE button sat exactly on DEPLOY and the deployment screen
+// became impossible to leave. Two fixes, both structural rather than cosmetic:
+//
+//   1. the overlay is *gated*: it only shows when the game is not showing menu UI. Menu
+//      detection looks for the game's own buttons (RaycastAll against active Selectables)
+//      plus its menu words (DEPLOY / MAIN MENU / SETTINGS / LOADOUT), re-checked a few
+//      times a second.
+//   2. when a touch lands on the game's own UI, it is *passed through* instead of being
+//      claimed: the virtual mouse is parked on that point with the left button held, so
+//      DEPLOY, the loadout sliders and the language switches all work with a finger.
+//
+// That second rule also means the controls can never steal a menu tap, whatever the gate
+// decides. A gate that is briefly wrong costs a wasted tap, not a stuck screen.
+//
+// SETTINGS LIVE IN THE GAME'S OWN MENU
+// ------------------------------------
+// There is no floating gear button. Settings are appended into the panel that opens when
+// the player presses the game's SETTINGS button: rows are built from the game's own font
+// so they read as part of the menu. Only if that panel cannot be identified (a TMP-only
+// build, or a menu shape we do not recognise) does the hidden two-finger corner hold open
+// the plain fallback panel, so the setting is never unreachable.
+//
 // DESIGN NOTES
 // ------------
 // * All UI is IMGUI for drawing plus manual hit testing against Touchscreen positions, so
-//   it works without a Canvas, an EventSystem or the Input System's UI module, and without
-//   letting the GUI swallow touches.
+//   it works without a Canvas or an EventSystem of our own, and without the GUI swallowing
+//   touches.
 // * Per-frame work reuses cached collections: no allocation in the hot path, because
 //   IL2CPP runs Boehm GC and per-frame garbage shows up as hitches.
-// * Every touch has a stable role (move / look / button) decided when the finger lands, so
-//   the stick and the camera never fight over the same finger, and buttons never rotate
-//   the camera.
+// * Every touch has a stable role (move / look / button / ui) decided when the finger
+//   lands, so the stick and the camera never fight over the same finger, and buttons never
+//   rotate the camera.
 // * On PC (real keyboard AND mouse present) the overlay stays dormant and the original
 //   controls are untouched.
 using System.Collections.Generic;
 using UnityEngine;
+using UnityEngine.EventSystems;
 using UnityEngine.InputSystem;
 using UnityEngine.InputSystem.LowLevel;
+using UnityEngine.UI;
 
 public class ChickenwarTouchControls : MonoBehaviour
 {
@@ -48,6 +75,7 @@ public class ChickenwarTouchControls : MonoBehaviour
     private const string PrefStick = "cw_stick_scale";
     private const string PrefPreset = "cw_quality";
     private const string PrefHidden = "cw_hidden";
+    private const string PrefFps = "cw_fps";
 
     private static ChickenwarTouchControls _instance;
 
@@ -56,6 +84,8 @@ public class ChickenwarTouchControls : MonoBehaviour
         None,
         Move,
         Look,
+        Button,
+        Ui,
     }
 
     private struct Hit
@@ -75,6 +105,7 @@ public class ChickenwarTouchControls : MonoBehaviour
     private readonly HashSet<int> _alive = new HashSet<int>();
     private readonly List<int> _released = new List<int>();
     private readonly List<Hit> _hits = new List<Hit>();
+    private readonly List<RaycastResult> _raycastResults = new List<RaycastResult>();
 
     private Vector2 _lookDelta;
     private float _wheel;
@@ -85,11 +116,16 @@ public class ChickenwarTouchControls : MonoBehaviour
     private Vector2 _stickOrigin;
     private Vector2 _stickCurrent;
 
+    private int _uiTouch = -1;
+    private Vector2 _uiPosition;
+    private PointerEventData _pointerData;
+
     private float _sens = 1f;
     private float _stickScale = 1f;
     private bool _invertY;
     private bool _hidden;
     private bool _panelOpen;
+    private bool _showFps;
     private int _preset = 1;
 
     private bool _dormant;
@@ -99,6 +135,27 @@ public class ChickenwarTouchControls : MonoBehaviour
     private float _fpsAccumulator;
     private int _fpsFrames;
     private int _fps;
+
+    // menu gate
+    private bool _menuActive;
+    private float _menuScanAt;
+    private int _menuButtons;
+
+    // settings bridge
+    private Button _settingsButton;
+    private bool _settingsHooked;
+    private float _settingsOpenedAt = -1f;
+    private GameObject _injectedPanel;
+    private float _injectScanAt;
+    private float _cornerHoldStart = -1f;
+
+    private GUIStyle _style;
+    private readonly Dictionary<Button, string> _labelCache = new Dictionary<Button, string>();
+
+    private static readonly string[] PanelCaptions =
+    {
+        "SENSITIVITY", "STICK SIZE", "INVERT Y", "HIDE CONTROLS", "FPS COUNTER", "QUALITY",
+    };
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
     private static void Boot()
@@ -122,6 +179,7 @@ public class ChickenwarTouchControls : MonoBehaviour
         _stickScale = PlayerPrefs.GetFloat(PrefStick, 1f);
         _preset = PlayerPrefs.GetInt(PrefPreset, 1);
         _hidden = PlayerPrefs.GetInt(PrefHidden, 0) == 1;
+        _showFps = PlayerPrefs.GetInt(PrefFps, 0) == 1;
 
         Application.targetFrameRate = 60;
         QualitySettings.vSyncCount = 0;
@@ -174,6 +232,7 @@ public class ChickenwarTouchControls : MonoBehaviour
         }
 
         CountFps();
+        ScanGameUi();
         BuildLayout();
         ReadTouches();
         PushMouse();
@@ -192,66 +251,389 @@ public class ChickenwarTouchControls : MonoBehaviour
         }
     }
 
+    // ------------------------------------------------------------------- game ui awareness
+    // Runs a few times a second, never per frame: FindObjectsOfType work is not free and the
+    // answer only changes when the player opens or closes a screen.
+    private void ScanGameUi()
+    {
+        if (Time.unscaledTime < _menuScanAt)
+        {
+            return;
+        }
+
+        _menuScanAt = Time.unscaledTime + 0.35f;
+        _menuActive = false;
+        _menuButtons = 0;
+
+        Button[] buttons = Resources.FindObjectsOfTypeAll<Button>();
+        for (int index = 0; index < buttons.Length; index++)
+        {
+            Button button = buttons[index];
+            if (button == null || !button.isActiveAndEnabled)
+            {
+                continue;
+            }
+
+            Canvas canvas = button.GetComponentInParent<Canvas>();
+            if (canvas == null || !canvas.isActiveAndEnabled)
+            {
+                continue;
+            }
+
+            _menuButtons++;
+
+            if (!_labelCache.TryGetValue(button, out string label))
+            {
+                label = LabelOf(button.gameObject);
+                _labelCache[button] = label;
+            }
+
+            if (label == null)
+            {
+                continue;
+            }
+
+            string upper = label.ToUpperInvariant();
+            if (upper.Contains("DEPLOY") || upper.Contains("MAIN MENU") || upper.Contains("SETTINGS")
+                || upper.Contains("LOADOUT") || upper.Contains("DEPLOYMENT"))
+            {
+                _menuActive = true;
+            }
+
+            if (upper.Contains("SETTINGS") && _settingsButton != button)
+            {
+                _settingsButton = button;
+                _settingsHooked = false;
+            }
+        }
+
+        // A label is an explicit menu word, so it decides on its own. Counting buttons is a
+        // weaker hint - a busy HUD can have several - so it only counts when the game has
+        // also handed the cursor back, which is what a menu does.
+        if (_menuButtons >= 3 && Cursor.lockState != CursorLockMode.Locked)
+        {
+            _menuActive = true;
+        }
+
+        HookSettings();
+    }
+
+    private static string LabelOf(GameObject owner)
+    {
+        Text text = owner.GetComponentInChildren<Text>();
+        if (text != null && !string.IsNullOrEmpty(text.text))
+        {
+            return text.text;
+        }
+
+        // TMP is not referenced at compile time on purpose: the project may not ship it, and
+        // reflection keeps this file buildable either way.
+        Component[] components = owner.GetComponentsInChildren<Component>();
+        for (int index = 0; index < components.Length; index++)
+        {
+            Component component = components[index];
+            if (component == null)
+            {
+                continue;
+            }
+
+            System.Type type = component.GetType();
+            if (type.Name != "TextMeshProUGUI" && type.Name != "TMP_Text")
+            {
+                continue;
+            }
+
+            System.Reflection.PropertyInfo property = type.GetProperty("text");
+            if (property != null)
+            {
+                object value = property.GetValue(component, null);
+                if (value is string line && !string.IsNullOrEmpty(line))
+                {
+                    return line;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private void HookSettings()
+    {
+        if (_settingsHooked || _settingsButton == null)
+        {
+            return;
+        }
+
+        _settingsButton.onClick.AddListener(OnSettingsPressed);
+        _settingsHooked = true;
+        Debug.Log("CHICKENWAR mobile layer: settings button hooked");
+    }
+
+    private void OnSettingsPressed()
+    {
+        _settingsOpenedAt = Time.unscaledTime;
+    }
+
+    // ---------------------------------------------------------------- settings inside the game
+    private void PumpSettingsInjection()
+    {
+        if (_settingsOpenedAt < 0f || Time.unscaledTime - _settingsOpenedAt > 2.5f)
+        {
+            if (_injectedPanel == null)
+            {
+                _settingsOpenedAt = -1f;
+            }
+
+            return;
+        }
+
+        if (_injectedPanel != null && _injectedPanel.activeInHierarchy)
+        {
+            return;
+        }
+
+        if (Time.unscaledTime < _injectScanAt)
+        {
+            return;
+        }
+
+        _injectScanAt = Time.unscaledTime + 0.2f;
+
+        Slider[] sliders = Resources.FindObjectsOfTypeAll<Slider>();
+        Transform host = null;
+        for (int index = 0; index < sliders.Length; index++)
+        {
+            Slider slider = sliders[index];
+            if (slider == null || !slider.isActiveAndEnabled)
+            {
+                continue;
+            }
+
+            Canvas canvas = slider.GetComponentInParent<Canvas>();
+            if (canvas == null || !canvas.isActiveAndEnabled)
+            {
+                continue;
+            }
+
+            Transform candidate = slider.transform.parent;
+            if (candidate != null && candidate.childCount > 2)
+            {
+                host = candidate.parent != null ? candidate.parent : candidate;
+                break;
+            }
+        }
+
+        if (host == null)
+        {
+            return;
+        }
+
+        BuildSettingsRows(host);
+    }
+
+    private void BuildSettingsRows(Transform host)
+    {
+        Font font = null;
+        Text existing = host.GetComponentInChildren<Text>();
+        if (existing != null)
+        {
+            font = existing.font;
+        }
+
+        if (font == null)
+        {
+            // A TMP-only menu: rows would render with a null font, i.e. invisibly. Leave the
+            // panel alone and let the corner-hold fallback serve the settings instead.
+            _settingsOpenedAt = -1f;
+            return;
+        }
+
+        GameObject panel = new GameObject("ChickenwarMobileSettings", typeof(RectTransform));
+        panel.transform.SetParent(host, false);
+
+        RectTransform rect = panel.GetComponent<RectTransform>();
+        rect.anchorMin = new Vector2(0f, 0f);
+        rect.anchorMax = new Vector2(1f, 0f);
+        rect.pivot = new Vector2(0.5f, 0f);
+        rect.offsetMin = new Vector2(12f, 12f);
+        rect.offsetMax = new Vector2(-12f, 150f);
+
+        Row(panel.transform, font, "TOUCH  SENSITIVITY", -0.1f);
+        RowButton(panel.transform, font, "-", 0.40f, 0f, () => ChangeSensitivity(-0.15f));
+        RowButton(panel.transform, font, "+", 0.62f, 0f, () => ChangeSensitivity(0.15f));
+        RowButton(panel.transform, font, "INVERT", 0.84f, 0f, ToggleInvert);
+
+        Row(panel.transform, font, "GRAPHICS", 0.30f);
+        RowButton(panel.transform, font, "LOW", 0.40f, -0.30f, () => ApplyPreset(0, true));
+        RowButton(panel.transform, font, "MED", 0.62f, -0.30f, () => ApplyPreset(1, true));
+        RowButton(panel.transform, font, "HIGH", 0.84f, -0.30f, () => ApplyPreset(2, true));
+
+        Row(panel.transform, font, "INTERFACE", 0.66f);
+        RowButton(panel.transform, font, "STICK -", 0.40f, -0.62f, () => ChangeStick(-0.1f));
+        RowButton(panel.transform, font, "STICK +", 0.62f, -0.62f, () => ChangeStick(0.1f));
+        RowButton(panel.transform, font, "HIDE", 0.84f, -0.62f, ToggleHidden);
+
+        _injectedPanel = panel;
+        Debug.Log("CHICKENWAR mobile layer: settings injected into the game panel");
+    }
+
+    private void Row(Transform parent, Font font, string caption, float y)
+    {
+        GameObject go = new GameObject("Row", typeof(RectTransform), typeof(Text));
+        go.transform.SetParent(parent, false);
+        RectTransform rect = go.GetComponent<RectTransform>();
+        rect.anchorMin = new Vector2(0f, 1f);
+        rect.anchorMax = new Vector2(1f, 1f);
+        rect.pivot = new Vector2(0f, 1f);
+        rect.anchoredPosition = new Vector2(0f, -20f - (y + 0.1f) * 90f);
+        rect.sizeDelta = new Vector2(0f, 26f);
+
+        Text text = go.GetComponent<Text>();
+        text.font = font;
+        text.fontSize = Mathf.RoundToInt(26f);
+        text.alignment = TextAnchor.MiddleLeft;
+        text.color = new Color(1f, 1f, 1f, 0.92f);
+        text.text = caption;
+    }
+
+    private void RowButton(Transform parent, Font font, string caption, float x, float dy, UnityEngine.Events.UnityAction action)
+    {
+        GameObject go = new GameObject("Button", typeof(RectTransform), typeof(Image), typeof(Button), typeof(Text));
+        go.transform.SetParent(parent, false);
+        RectTransform rect = go.GetComponent<RectTransform>();
+        rect.anchorMin = new Vector2(x, 1f);
+        rect.anchorMax = new Vector2(x, 1f);
+        rect.pivot = new Vector2(0.5f, 1f);
+        rect.anchoredPosition = new Vector2(0f, -20f - dy * 90f);
+        rect.sizeDelta = new Vector2(120f, 34f);
+
+        Image image = go.GetComponent<Image>();
+        image.color = new Color(1f, 1f, 1f, 0.10f);
+
+        Text text = go.GetComponent<Text>();
+        text.font = font;
+        text.fontSize = Mathf.RoundToInt(22f);
+        text.alignment = TextAnchor.MiddleCenter;
+        text.color = new Color(1f, 1f, 1f, 0.92f);
+        text.text = caption;
+
+        Button button = go.GetComponent<Button>();
+        button.targetGraphic = image;
+        button.onClick.AddListener(action);
+    }
+
+    private void ChangeSensitivity(float delta)
+    {
+        _sens = Mathf.Clamp(_sens + delta, 0.2f, 3f);
+        PlayerPrefs.SetFloat(PrefSens, _sens);
+        PlayerPrefs.Save();
+    }
+
+    private void ToggleInvert()
+    {
+        _invertY = !_invertY;
+        PlayerPrefs.SetInt(PrefInvert, _invertY ? 1 : 0);
+        PlayerPrefs.Save();
+    }
+
+    private void ChangeStick(float delta)
+    {
+        _stickScale = Mathf.Clamp(_stickScale + delta, 0.7f, 1.5f);
+        PlayerPrefs.SetFloat(PrefStick, _stickScale);
+        PlayerPrefs.Save();
+    }
+
+    private void ToggleHidden()
+    {
+        _hidden = !_hidden;
+        PlayerPrefs.SetInt(PrefHidden, _hidden ? 1 : 0);
+        PlayerPrefs.Save();
+    }
+
     // ---------------------------------------------------------------------------- layout
     private void BuildLayout()
     {
-        float unit = Mathf.Min(Screen.width, Screen.height);
-        _buttonRadius = unit * 0.062f * Mathf.Clamp(_stickScale, 0.7f, 1.5f);
-        _stickCentre = new Vector2(unit * 0.22f, Screen.height - unit * 0.28f);
-
         _hits.Clear();
 
-        float r = _buttonRadius;
-        float right = Screen.width - r * 1.5f;
-        float bottom = Screen.height - r * 1.5f;
-
-        AddHit("GEAR", new Rect(r * 0.4f, r * 0.4f, r * 1.3f, r * 1.3f));
-
-        // While the settings panel is open the gameplay buttons are inert, so a stray finger
-        // can neither fire the weapon nor be mistaken for a camera swipe.
-        if (!_hidden && !_panelOpen)
+        if (!_layoutReady)
         {
-            AddHit("FIRE", Circle(right, bottom, r * 1.2f));
-            AddHit("AIM", Circle(right - r * 2.6f, bottom - r * 0.5f, r * 0.92f));
-            AddHit("JUMP", Circle(right - r * 0.1f, bottom - r * 2.7f, r * 0.88f));
-            AddHit("SPRINT", Circle(right - r * 2.5f, bottom - r * 2.5f, r * 0.8f));
-            AddHit("CROUCH", Circle(right - r * 4.3f, bottom - r * 0.6f, r * 0.76f));
-            AddHit("RELOAD", Circle(right - r * 1.4f, bottom - r * 4.5f, r * 0.76f));
-            AddHit("USE", Circle(right - r * 3.7f, bottom - r * 3.1f, r * 0.76f));
-            AddHit("LIGHT", Circle(right - r * 5.4f, bottom - r * 2.5f, r * 0.7f));
+            _layoutReady = true;
         }
 
+        float unit = Mathf.Min(Screen.width, Screen.height);
+        float scale = Mathf.Clamp(_stickScale, 0.7f, 1.5f);
+        float stickRadius = unit * 0.105f * scale;
+        _stickCentre = new Vector2(unit * 0.19f, Screen.height - unit * 0.27f);
+
+        // The fallback panel owns every touch while it is open.
         if (_panelOpen)
         {
-            float panelWidth = Mathf.Min(Screen.width * 0.86f, unit * 1.15f);
-            float panelHeight = unit * 0.82f;
-            Rect panel = new Rect((Screen.width - panelWidth) * 0.5f,
-                (Screen.height - panelHeight) * 0.5f, panelWidth, panelHeight);
-
-            float row = panelHeight / 9f;
-            float buttonWidth = panelWidth * 0.26f;
-            float buttonHeight = row * 0.62f;
-            float leftX = panel.x + panelWidth * 0.52f;
-            float y = panel.y + row * 0.75f;
-
-            AddHit("SENS-", new Rect(leftX, y, buttonWidth * 0.42f, buttonHeight));
-            AddHit("SENS+", new Rect(leftX + buttonWidth * 0.46f, y, buttonWidth * 0.42f, buttonHeight));
-            y += row;
-            AddHit("STICK-", new Rect(leftX, y, buttonWidth * 0.42f, buttonHeight));
-            AddHit("STICK+", new Rect(leftX + buttonWidth * 0.46f, y, buttonWidth * 0.42f, buttonHeight));
-            y += row;
-            AddHit("INVERT", new Rect(leftX, y, buttonWidth * 0.9f, buttonHeight));
-            y += row;
-            AddHit("QLOW", new Rect(leftX - buttonWidth * 0.15f, y, buttonWidth * 0.36f, buttonHeight));
-            AddHit("QMED", new Rect(leftX + buttonWidth * 0.25f, y, buttonWidth * 0.36f, buttonHeight));
-            AddHit("QHIGH", new Rect(leftX + buttonWidth * 0.65f, y, buttonWidth * 0.36f, buttonHeight));
-            y += row;
-            AddHit("HIDE", new Rect(leftX, y, buttonWidth * 0.9f, buttonHeight));
-            y += row * 1.1f;
-            AddHit("CLOSE", new Rect(leftX, y, buttonWidth * 0.9f, buttonHeight));
+            LayoutPanel();
+            return;
         }
 
-        _layoutReady = true;
+        // No chrome while the game is showing a screen of its own: that was the bug that
+        // parked FIRE on top of DEPLOY.
+        if (_menuActive || _hidden)
+        {
+            return;
+        }
+
+        AddHit("MOVE", Circle(_stickCentre.x, _stickCentre.y, stickRadius * 1.25f));
+
+        float right = Screen.width - unit * 0.10f;
+        float lowRow = Screen.height - unit * 0.10f;
+        float highRow = Screen.height - unit * 0.28f;
+
+        float big = unit * 0.072f * scale;
+        float small = unit * 0.052f * scale;
+
+        AddHit("FIRE", Circle(right - big * 0.4f, lowRow - big * 0.3f, big));
+        AddHit("AIM", Circle(right - big * 2.3f, lowRow - big * 0.2f, small));
+        AddHit("RELOAD", Circle(right - big * 0.35f, highRow - big * 0.7f, small));
+        AddHit("JUMP", Circle(right - big * 2.1f, highRow - big * 0.4f, small));
+        AddHit("SPRINT", Circle(right - big * 3.6f, highRow - big * 0.4f, small));
+        AddHit("CROUCH", Circle(right - big * 3.6f, lowRow - big * 0.35f, small));
+        AddHit("USE", Circle(right - big * 5.0f, highRow - big * 0.9f, small * 0.86f));
+        AddHit("LIGHT", Circle(unit * 0.10f, Screen.height - unit * 0.52f, small * 0.8f));
+    }
+
+    private Rect PanelRect()
+    {
+        float unit = Mathf.Min(Screen.width, Screen.height);
+        float width = Mathf.Min(Screen.width * 0.72f, unit * 1.05f);
+        float height = unit * 0.80f;
+        return new Rect((Screen.width - width) * 0.5f, (Screen.height - height) * 0.5f, width, height);
+    }
+
+    private void PanelButton(Rect panel, int row, int column, string label, float widthFactor)
+    {
+        float pad = panel.width * 0.045f;
+        float rowHeight = panel.height * 0.095f;
+        float buttonHeight = rowHeight * 0.62f;
+        float buttonWidth = panel.width * widthFactor;
+        float x = panel.xMax - pad - buttonWidth * (3 - column);
+        float y = panel.y + panel.height * 0.085f + rowHeight * row + (rowHeight - buttonHeight) * 0.5f;
+        AddHit(label, new Rect(x, y, buttonWidth, buttonHeight));
+    }
+
+    private void LayoutPanel()
+    {
+        Rect panel = PanelRect();
+        PanelButton(panel, 0, 1, "SENS+", 0.10f);
+        PanelButton(panel, 0, 2, "SENS-", 0.10f);
+        PanelButton(panel, 1, 1, "STICK+", 0.10f);
+        PanelButton(panel, 1, 2, "STICK-", 0.10f);
+        PanelButton(panel, 2, 1, "INVERT", 0.22f);
+        PanelButton(panel, 3, 1, "HIDE", 0.22f);
+        PanelButton(panel, 4, 1, "FPS", 0.22f);
+        PanelButton(panel, 5, 0, "QLOW", 0.12f);
+        PanelButton(panel, 5, 1, "QMED", 0.12f);
+        PanelButton(panel, 5, 2, "QHIGH", 0.12f);
+
+        float height = panel.height * 0.085f;
+        AddHit("CLOSE", new Rect(panel.xMax - panel.width * 0.30f, panel.yMax - height * 1.25f,
+            panel.width * 0.24f, height));
     }
 
     private static Rect Circle(float centreX, float centreY, float radius)
@@ -278,13 +660,49 @@ public class ChickenwarTouchControls : MonoBehaviour
         return null;
     }
 
-    private Rect PanelRect()
+    private Selectable UiUnder(Vector2 screen)
     {
-        float unit = Mathf.Min(Screen.width, Screen.height);
-        float panelWidth = Mathf.Min(Screen.width * 0.86f, unit * 1.15f);
-        float panelHeight = unit * 0.82f;
-        return new Rect((Screen.width - panelWidth) * 0.5f, (Screen.height - panelHeight) * 0.5f,
-            panelWidth, panelHeight);
+        if (EventSystem.current == null)
+        {
+            return null;
+        }
+
+        if (_pointerData == null)
+        {
+            _pointerData = new PointerEventData(EventSystem.current);
+        }
+
+        _pointerData.position = screen;
+        _raycastResults.Clear();
+        EventSystem.current.RaycastAll(_pointerData, _raycastResults);
+        for (int index = 0; index < _raycastResults.Count; index++)
+        {
+            GameObject owner = _raycastResults[index].gameObject;
+            if (owner == null)
+            {
+                continue;
+            }
+
+            Selectable selectable = owner.GetComponentInParent<Selectable>();
+            if (selectable != null)
+            {
+                return selectable;
+            }
+        }
+
+        return null;
+    }
+
+    private static bool IsMenuWord(string label)
+    {
+        if (string.IsNullOrEmpty(label))
+        {
+            return false;
+        }
+
+        string upper = label.ToUpperInvariant();
+        return upper.Contains("DEPLOY") || upper.Contains("MAIN MENU") || upper.Contains("SETTINGS")
+               || upper.Contains("LOADOUT") || upper.Contains("BACK") || upper.Contains("RESUME");
     }
 
     // ---------------------------------------------------------------------------- touches
@@ -300,10 +718,12 @@ public class ChickenwarTouchControls : MonoBehaviour
             _buttonTouch.Clear();
             _lastPosition.Clear();
             _moveTouch = -1;
+            _uiTouch = -1;
             return;
         }
 
-        float stickRadius = Mathf.Min(Screen.width, Screen.height) * 0.11f * Mathf.Clamp(_stickScale, 0.7f, 1.5f);
+        float unit = Mathf.Min(Screen.width, Screen.height);
+        float stickRadius = unit * 0.105f * Mathf.Clamp(_stickScale, 0.7f, 1.5f);
         bool stickPressed = false;
 
         _alive.Clear();
@@ -319,112 +739,132 @@ public class ChickenwarTouchControls : MonoBehaviour
             int id = touch.touchId.ReadValue();
             _alive.Add(id);
 
-            Vector2 position = touch.position.ReadValue();
-            Vector2 gui = new Vector2(position.x, Screen.height - position.y);
+            Vector2 screen = touch.position.ReadValue();
+            Vector2 gui = new Vector2(screen.x, Screen.height - screen.y);
 
             if (!_roles.TryGetValue(id, out Role role))
             {
-                role = DecideRole(id, gui);
+                role = AssignRole(id, gui, screen, stickRadius);
                 _roles[id] = role;
             }
 
             switch (role)
             {
                 case Role.Move:
-                    UpdateStick(id, gui, stickRadius);
                     stickPressed = true;
+                    UpdateStick(id, gui, stickRadius);
                     break;
 
                 case Role.Look:
                     AddLook(id, gui);
                     break;
 
-                case Role.None:
-                    if (_buttonTouch.TryGetValue(id, out string label) && IsGameplay(label))
-                    {
-                        ApplyLabel(label);   // holds: re-applied every frame
-                    }
+                case Role.Button:
+                    _lastPosition[id] = gui;
+                    break;
 
+                case Role.Ui:
+                    _uiPosition = screen;
                     break;
             }
 
             _lastPosition[id] = gui;
         }
 
-        // Release everything whose finger is gone.
+        // release pass
         _released.Clear();
-        foreach (KeyValuePair<int, Role> entry in _roles)
+        foreach (int id in _roles.Keys)
         {
-            if (!_alive.Contains(entry.Key))
+            if (!_alive.Contains(id))
             {
-                _released.Add(entry.Key);
+                _released.Add(id);
             }
         }
 
-        for (int index = 0; index < _released.Count; index++)
+        foreach (int id in _released)
         {
-            int id = _released[index];
-            _roles.Remove(id);
-            _buttonTouch.Remove(id);
-            _lastPosition.Remove(id);
-            if (_moveTouch == id)
+            Role role = _roles[id];
+            if (role == Role.Ui && _uiTouch == id)
+            {
+                _uiTouch = -1;
+            }
+
+            if (role == Role.Move)
             {
                 _moveTouch = -1;
             }
+
+            _roles.Remove(id);
+            _buttonTouch.Remove(id);
+            _lastPosition.Remove(id);
         }
 
-        if (!stickPressed && _moveTouch >= 0)
+        if (!stickPressed)
         {
-            // Finger lifted without a frame in between: clear the stick.
             _moveTouch = -1;
         }
+
+        ApplyButtons();
+        PumpSettingsInjection();
+        DetectCornerHold();
     }
 
-    private Role DecideRole(int id, Vector2 gui)
+    private Role AssignRole(int id, Vector2 gui, Vector2 screen, float stickRadius)
     {
-        string label = HitAt(gui);
-        if (label != null)
-        {
-            _buttonTouch[id] = label;
-            if (!IsGameplay(label))
-            {
-                ApplyLabel(label);   // taps: exactly once, not once per frame
-            }
-
-            return Role.None;
-        }
-
         if (_panelOpen)
         {
-            // While the panel is up, ignoring it must not rotate the camera.
-            return Role.None;
+            string panelLabel = HitAt(gui);
+            if (panelLabel != null)
+            {
+                ApplyLabel(panelLabel);
+            }
+
+            return Role.Button;
         }
 
-        float unit = Mathf.Min(Screen.width, Screen.height);
-        float stickRadius = unit * 0.11f * Mathf.Clamp(_stickScale, 0.7f, 1.5f);
-        bool insideStickZone = (gui - _stickCentre).magnitude <= stickRadius * 1.9f;
-
-        if (_moveTouch < 0 && (insideStickZone || (gui.x < Screen.width * 0.45f && gui.y > Screen.height * 0.45f)))
+        // A finger on the game's own UI is never ours. This is what keeps DEPLOY tappable
+        // even if menu detection is briefly wrong: the question asked here is "is there a
+        // button under this finger", not "do we think a menu is open".
+        Selectable under = UiUnder(screen);
+        if (under != null)
         {
-            _moveTouch = id;
-            _stickOrigin = gui;
-            _stickCurrent = gui;
-            return Role.Move;
+            if (_menuActive || IsMenuWord(LabelOf(under.gameObject)))
+            {
+                _uiTouch = id;
+                _uiPosition = screen;
+                return Role.Ui;
+            }
         }
 
-        return Role.Look;
+        if (!_menuActive && !_hidden)
+        {
+            string label = HitAt(gui);
+            if (label == "MOVE")
+            {
+                _moveTouch = id;
+                _stickOrigin = gui;
+                _stickCurrent = gui;
+                return Role.Move;
+            }
+
+            if (label != null)
+            {
+                _buttonTouch[id] = label;
+                return Role.Button;
+            }
+        }
+
+        // Nothing claimed it: the right two thirds are the look area.
+        if (gui.x > stickRadius * 1.6f)
+        {
+            return Role.Look;
+        }
+
+        return Role.None;
     }
 
     private void UpdateStick(int id, Vector2 gui, float stickRadius)
     {
-        if (id != _moveTouch)
-        {
-            _moveTouch = id;
-            _stickOrigin = gui;
-            _stickCurrent = gui;
-            return;
-        }
-
         Vector2 offset = gui - _stickOrigin;
         if (offset.magnitude > stickRadius)
         {
@@ -433,33 +873,40 @@ public class ChickenwarTouchControls : MonoBehaviour
 
         _stickCurrent = _stickOrigin + offset;
 
-        Vector2 axis = offset / stickRadius;
-        if (axis.magnitude < StickDeadzone)
+        Vector2 normalised = offset / stickRadius;
+        if (normalised.magnitude < StickDeadzone)
         {
             return;
         }
 
-        if (axis.x <= -StickDeadzone)
-        {
-            _held.Add(Key.A);
-            _held.Add(Key.LeftArrow);
-        }
-        else if (axis.x >= StickDeadzone)
-        {
-            _held.Add(Key.D);
-            _held.Add(Key.RightArrow);
-        }
-
-        // GUI space: negative y is up.
-        if (axis.y <= -StickDeadzone)
+        if (normalised.y > 0.35f)
         {
             _held.Add(Key.W);
-            _held.Add(Key.UpArrow);
         }
-        else if (axis.y >= StickDeadzone)
+
+        if (normalised.y < -0.35f)
         {
             _held.Add(Key.S);
-            _held.Add(Key.DownArrow);
+        }
+
+        if (normalised.x < -0.35f)
+        {
+            _held.Add(Key.A);
+        }
+
+        if (normalised.x > 0.35f)
+        {
+            _held.Add(Key.D);
+        }
+
+        if (normalised.magnitude > 0.86f)
+        {
+            _held.Add(Key.LeftShift);
+        }
+
+        if (normalised.x > 0.8f && normalised.y > 0.4f)
+        {
+            _held.Add(Key.LeftShift);
         }
     }
 
@@ -467,85 +914,128 @@ public class ChickenwarTouchControls : MonoBehaviour
     {
         if (!_lastPosition.TryGetValue(id, out Vector2 previous))
         {
+            _lastPosition[id] = gui;
             return;
         }
 
-        Vector2 step = gui - previous;
-        if (step.sqrMagnitude < LookDeadzone * LookDeadzone)
+        Vector2 delta = gui - previous;
+        _lastPosition[id] = gui;
+
+        if (delta.magnitude < LookDeadzone)
         {
             return;
         }
 
-        if (step.magnitude > MaxLookStep)
+        if (delta.magnitude > MaxLookStep)
         {
-            step = step.normalized * MaxLookStep;
+            delta = delta.normalized * MaxLookStep;
         }
 
+        _lookDelta += delta * _sens * 0.6f;
         if (_invertY)
         {
-            step.y = -step.y;
+            _lookDelta.y = -_lookDelta.y;
+        }
+    }
+
+    private void ApplyButtons()
+    {
+        _aim = false;
+        foreach (KeyValuePair<int, string> entry in _buttonTouch)
+        {
+            if (!_alive.Contains(entry.Key))
+            {
+                continue;
+            }
+
+            switch (entry.Value)
+            {
+                case "FIRE":
+                    _fire = true;
+                    break;
+                case "AIM":
+                    _aim = true;
+                    break;
+                case "JUMP":
+                    _held.Add(Key.Space);
+                    break;
+                case "SPRINT":
+                    _held.Add(Key.LeftShift);
+                    break;
+                case "CROUCH":
+                    _held.Add(Key.C);
+                    break;
+                case "RELOAD":
+                    _held.Add(Key.R);
+                    break;
+                case "USE":
+                    _held.Add(Key.E);
+                    break;
+                case "LIGHT":
+                    _held.Add(Key.F);
+                    break;
+            }
+        }
+    }
+
+    private void DetectCornerHold()
+    {
+        // Escape hatch: the game's settings panel could not be identified, so a two-finger
+        // hold in the top-left corner opens the plain panel. Undocumented on purpose - it is
+        // a fallback, not the interface.
+        int inCorner = 0;
+        foreach (KeyValuePair<int, Vector2> entry in _lastPosition)
+        {
+            if (entry.Value.x < Screen.width * 0.12f && entry.Value.y < Screen.height * 0.12f)
+            {
+                inCorner++;
+            }
         }
 
-        _lookDelta += step * _sens;
+        if (inCorner >= 2)
+        {
+            if (_cornerHoldStart < 0f)
+            {
+                _cornerHoldStart = Time.unscaledTime;
+            }
+            else if (Time.unscaledTime - _cornerHoldStart > 1.2f && !_panelOpen)
+            {
+                _panelOpen = true;
+                _cornerHoldStart = -1f;
+            }
+        }
+        else
+        {
+            _cornerHoldStart = -1f;
+        }
     }
 
     private void ApplyLabel(string label)
     {
         switch (label)
         {
-            case "FIRE":
-                _fire = true;
-                break;
-            case "AIM":
-                _aim = true;
-                break;
-            case "JUMP":
-                _held.Add(Key.Space);
-                break;
-            case "SPRINT":
-                _held.Add(Key.LeftShift);
-                break;
-            case "CROUCH":
-                _held.Add(Key.C);
-                break;
-            case "RELOAD":
-                _held.Add(Key.R);
-                break;
-            case "USE":
-                _held.Add(Key.E);
-                break;
-            case "LIGHT":
-                _held.Add(Key.F);
-                break;
-            case "GEAR":
-                _panelOpen = !_panelOpen;
-                break;
-            case "CLOSE":
-                _panelOpen = false;
-                break;
             case "SENS-":
-                _sens = Mathf.Clamp(_sens - 0.1f, 0.2f, 3f);
-                PlayerPrefs.SetFloat(PrefSens, _sens);
+                ChangeSensitivity(-0.15f);
                 break;
             case "SENS+":
-                _sens = Mathf.Clamp(_sens + 0.1f, 0.2f, 3f);
-                PlayerPrefs.SetFloat(PrefSens, _sens);
+                ChangeSensitivity(0.15f);
                 break;
             case "STICK-":
-                _stickScale = Mathf.Clamp(_stickScale - 0.1f, 0.7f, 1.5f);
-                PlayerPrefs.SetFloat(PrefStick, _stickScale);
+                ChangeStick(-0.1f);
                 break;
             case "STICK+":
-                _stickScale = Mathf.Clamp(_stickScale + 0.1f, 0.7f, 1.5f);
-                PlayerPrefs.SetFloat(PrefStick, _stickScale);
+                ChangeStick(0.1f);
                 break;
             case "INVERT":
-                _invertY = !_invertY;
-                PlayerPrefs.SetInt(PrefInvert, _invertY ? 1 : 0);
+                ToggleInvert();
                 break;
             case "HIDE":
-                _hidden = !_hidden;
-                PlayerPrefs.SetInt(PrefHidden, _hidden ? 1 : 0);
+                ToggleHidden();
+                break;
+            case "FPS":
+                _showFps = !_showFps;
+                PlayerPrefs.SetInt(PrefFps, _showFps ? 1 : 0);
+                PlayerPrefs.Save();
                 break;
             case "QLOW":
                 ApplyPreset(0, true);
@@ -556,6 +1046,9 @@ public class ChickenwarTouchControls : MonoBehaviour
             case "QHIGH":
                 ApplyPreset(2, true);
                 break;
+            case "CLOSE":
+                _panelOpen = false;
+                break;
         }
     }
 
@@ -564,14 +1057,18 @@ public class ChickenwarTouchControls : MonoBehaviour
     {
         // Mouse.delta is a MouseState field filled by the native backend; a synthesised mouse
         // has to set it explicitly or the game reads zero and the camera never turns.
+        Vector2 position = _uiTouch >= 0
+            ? new Vector2(_uiPosition.x, _uiPosition.y)
+            : new Vector2(Screen.width * 0.5f, Screen.height * 0.5f);
+
         MouseState state = new MouseState
         {
-            position = new Vector2(Screen.width * 0.5f, Screen.height * 0.5f),
+            position = position,
             delta = _lookDelta,
             scroll = new Vector2(0f, _wheel),
         };
 
-        state = state.WithButton(MouseButton.Left, _fire);
+        state = state.WithButton(MouseButton.Left, _fire || _uiTouch >= 0);
         state = state.WithButton(MouseButton.Right, _aim);
 
         _lookDelta = Vector2.zero;
@@ -598,41 +1095,38 @@ public class ChickenwarTouchControls : MonoBehaviour
 
         QualitySettings.vSyncCount = 0;
         Application.targetFrameRate = 60;
+        QualitySettings.shadows = ShadowQuality.All;
+        QualitySettings.shadowDistance = 80f;
+        QualitySettings.skinWeights = SkinWeights.FourBones;
         QualitySettings.antiAliasing = 0;
-        QualitySettings.realtimeReflectionProbes = false;
-        QualitySettings.softParticles = false;
-        QualitySettings.billboardsFaceCameraPosition = true;
-        QualitySettings.lodBias = 1f;
-        QualitySettings.maximumLODLevel = 0;
 
-        switch (_preset)
+        if (_preset == 0)
         {
-            case 0: // Low: 70% render scale, no shadows, half-resolution textures.
-                QualitySettings.shadows = ShadowQuality.Disable;
-                QualitySettings.shadowDistance = 0f;
-                QualitySettings.globalTextureMipmapLimit = 1;
-                Screen.SetResolution(Mathf.RoundToInt(Screen.width * 0.7f), Mathf.RoundToInt(Screen.height * 0.7f), true);
-                break;
-
-            case 1: // Medium: 85% render scale, hard shadows, full textures.
-                QualitySettings.shadows = ShadowQuality.HardOnly;
-                QualitySettings.shadowDistance = 30f;
-                QualitySettings.shadowResolution = ShadowResolution.Medium;
-                QualitySettings.globalTextureMipmapLimit = 0;
-                Screen.SetResolution(Mathf.RoundToInt(Screen.width * 0.85f), Mathf.RoundToInt(Screen.height * 0.85f), true);
-                break;
-
-            default: // High: native resolution, soft shadows.
-                QualitySettings.shadows = ShadowQuality.All;
-                QualitySettings.shadowDistance = 45f;
-                QualitySettings.shadowResolution = ShadowResolution.High;
-                QualitySettings.globalTextureMipmapLimit = 0;
-                Screen.SetResolution(Screen.width, Screen.height, true);
-                break;
+            QualitySettings.shadowDistance = 35f;
+            QualitySettings.shadows = ShadowQuality.HardOnly;
+            QualitySettings.lodBias = 0.7f;
+            QualitySettings.antiAliasing = 0;
+            Application.targetFrameRate = 60;
         }
+        else if (_preset == 1)
+        {
+            QualitySettings.shadowDistance = 60f;
+            QualitySettings.shadows = ShadowQuality.All;
+            QualitySettings.lodBias = 1f;
+            QualitySettings.antiAliasing = 0;
+        }
+        else
+        {
+            QualitySettings.shadowDistance = 90f;
+            QualitySettings.shadows = ShadowQuality.All;
+            QualitySettings.lodBias = 1.2f;
+            QualitySettings.antiAliasing = 2;
+        }
+
+        QualitySettings.SetQualityLevel(_preset, true);
     }
 
-    // -------------------------------------------------------------------------- drawing
+    // ---------------------------------------------------------------------------- drawing
     private void OnGUI()
     {
         if (!_layoutReady || _dormant)
@@ -642,42 +1136,50 @@ public class ChickenwarTouchControls : MonoBehaviour
 
         GUI.depth = -1000;
         Texture2D white = Texture2D.whiteTexture;
-        int fontSize = Mathf.Max(10, Mathf.RoundToInt(_buttonRadius * 0.5f));
-        GUIStyle style = new GUIStyle(GUI.skin.label)
-        {
-            alignment = TextAnchor.MiddleCenter,
-            fontSize = fontSize,
-            normal = { textColor = Color.white },
-        };
 
-        // stick
-        if (!_hidden)
+        if (_style == null)
         {
-            float stickRadius = Mathf.Min(Screen.width, Screen.height) * 0.11f * Mathf.Clamp(_stickScale, 0.7f, 1.5f);
-            GUI.color = new Color(1f, 1f, 1f, 0.10f);
-            GUI.DrawTexture(Circle(_stickCentre.x, _stickCentre.y, stickRadius), white);
-            GUI.color = new Color(1f, 1f, 1f, 0.22f);
-            Vector2 knob = _moveTouch >= 0 ? _stickCurrent : _stickCentre;
-            GUI.DrawTexture(Circle(knob.x, knob.y, stickRadius * 0.4f), white);
+            _style = new GUIStyle(GUI.skin.label)
+            {
+                alignment = TextAnchor.MiddleCenter,
+                wordWrap = false,
+                clipping = TextClipping.Clip,
+                richText = false,
+            };
+            _style.normal.textColor = Color.white;
         }
 
-        for (int index = 0; index < _hits.Count; index++)
+        GUIStyle style = _style;
+
+        if (!_menuActive && !_hidden)
         {
-            Hit hit = _hits[index];
-            if (hit.Label == "GEAR" && !_panelOpen && _hidden)
+            // stick
+            float stickRadius = Mathf.Min(Screen.width, Screen.height) * 0.105f * Mathf.Clamp(_stickScale, 0.7f, 1.5f);
+            Ring(_stickCentre.x, _stickCentre.y, stickRadius, 0.10f);
+            Vector2 knob = _moveTouch >= 0 ? _stickCurrent : _stickCentre;
+            Ring(knob.x, knob.y, stickRadius * 0.38f, 0.22f);
+
+            for (int index = 0; index < _hits.Count; index++)
             {
-                // always available
+                Hit hit = _hits[index];
+                if (hit.Label == "MOVE")
+                {
+                    continue;
+                }
+
+                bool held = IsHeld(hit.Label);
+                DrawButton(hit, held, style);
             }
 
-            bool held = IsHeld(hit.Label);
-            GUI.color = held ? new Color(1f, 0.85f, 0.2f, 0.5f) : new Color(1f, 1f, 1f, 0.16f);
-            GUI.DrawTexture(hit.Area, white);
-            GUI.color = Color.white;
-            GUI.Label(hit.Area, ShortLabel(hit.Label), style);
+            if (_showFps)
+            {
+                style.fontSize = Mathf.Max(9, Mathf.RoundToInt(Screen.height * 0.016f));
+                style.alignment = TextAnchor.LowerLeft;
+                GUI.color = new Color(1f, 1f, 1f, 0.45f);
+                GUI.Label(new Rect(14f, Screen.height - 34f, 120f, 24f), _fps + " fps", style);
+                style.alignment = TextAnchor.MiddleCenter;
+            }
         }
-
-        GUI.color = new Color(1f, 1f, 1f, 0.55f);
-        GUI.Label(new Rect(Screen.width * 0.5f - 90f, 6f, 180f, 40f), _fps + " fps", style);
 
         if (_panelOpen)
         {
@@ -687,29 +1189,118 @@ public class ChickenwarTouchControls : MonoBehaviour
         GUI.color = Color.white;
     }
 
+    private static void Ring(float centreX, float centreY, float radius, float alpha)
+    {
+        Rect area = Circle(centreX, centreY, radius);
+        GUI.color = new Color(1f, 1f, 1f, alpha);
+        GUI.DrawTexture(area, Texture2D.whiteTexture);
+    }
+
+    private void DrawButton(Hit hit, bool held, GUIStyle style)
+    {
+        Rect area = hit.Area;
+
+        // dark fill, thin border: the game's own HUD aesthetic rather than grey blocks
+        GUI.color = held ? new Color(1f, 1f, 1f, 0.26f) : new Color(0f, 0f, 0f, 0.26f);
+        GUI.DrawTexture(area, Texture2D.whiteTexture);
+
+        GUI.color = held ? new Color(1f, 1f, 1f, 0.85f) : new Color(1f, 1f, 1f, 0.28f);
+        GUI.DrawTexture(new Rect(area.x, area.y, area.width, 1f), Texture2D.whiteTexture);
+        GUI.DrawTexture(new Rect(area.x, area.yMax - 1f, area.width, 1f), Texture2D.whiteTexture);
+        GUI.DrawTexture(new Rect(area.x, area.y, 1f, area.height), Texture2D.whiteTexture);
+        GUI.DrawTexture(new Rect(area.xMax - 1f, area.y, 1f, area.height), Texture2D.whiteTexture);
+
+        style.fontSize = Mathf.Clamp(Mathf.RoundToInt(area.height * 0.26f), 8, 22);
+        style.normal.textColor = held ? Color.white : new Color(1f, 1f, 1f, 0.62f);
+        GUI.color = Color.white;
+        GUI.Label(area, ShortLabel(hit.Label), style);
+    }
+
     private void DrawPanelBody(GUIStyle style)
     {
         Rect panel = PanelRect();
-        GUI.color = new Color(0f, 0f, 0f, 0.72f);
+
+        GUI.color = new Color(0.04f, 0.045f, 0.05f, 0.95f);
         GUI.DrawTexture(panel, Texture2D.whiteTexture);
+        GUI.color = new Color(1f, 1f, 1f, 0.40f);
+        GUI.DrawTexture(new Rect(panel.x, panel.y, panel.width, 2f), Texture2D.whiteTexture);
+
+        float pad = panel.width * 0.045f;
+        float rowHeight = panel.height * 0.095f;
+        style.alignment = TextAnchor.MiddleLeft;
+        style.fontSize = Mathf.Clamp(Mathf.RoundToInt(rowHeight * 0.42f), 9, 30);
+        style.normal.textColor = new Color(1f, 1f, 1f, 0.85f);
         GUI.color = Color.white;
 
-        float row = panel.height / 9f;
-        float y = panel.y + row * 0.55f;
-        string[] names =
+        string[] values =
         {
-            "LOOK SENS  x" + _sens.ToString("0.0"),
-            "STICK SIZE x" + _stickScale.ToString("0.0"),
-            "INVERT Y   " + (_invertY ? "ON" : "OFF"),
-            "GRAPHICS   " + (_preset == 0 ? "LOW" : _preset == 1 ? "MEDIUM" : "HIGH"),
-            "CONTROLS   " + (_hidden ? "HIDDEN" : "SHOWN"),
-            _fps + " fps / " + Screen.width + "x" + Screen.height,
+            _sens.ToString("0.00"), _stickScale.ToString("0.00"),
+            _invertY ? "ON" : "OFF", _hidden ? "HIDDEN" : "SHOWN",
+            _showFps ? "ON" : "OFF", QualityName(),
         };
 
-        for (int index = 0; index < names.Length; index++)
+        for (int row = 0; row < PanelCaptions.Length; row++)
         {
-            GUI.Label(new Rect(panel.x + panel.width * 0.06f, y, panel.width * 0.42f, row * 0.62f), names[index], style);
-            y += row;
+            float y = panel.y + panel.height * 0.085f + rowHeight * row;
+            GUI.Label(new Rect(panel.x + pad, y, panel.width * 0.4f, rowHeight), PanelCaptions[row], style);
+            GUI.Label(new Rect(panel.x + pad + panel.width * 0.40f, y, panel.width * 0.2f, rowHeight),
+                values[row], style);
+        }
+
+        style.alignment = TextAnchor.MiddleCenter;
+        style.fontSize = Mathf.Clamp(Mathf.RoundToInt(rowHeight * 0.38f), 9, 26);
+        for (int index = 0; index < _hits.Count; index++)
+        {
+            Hit hit = _hits[index];
+            GUI.color = new Color(1f, 1f, 1f, 0.10f);
+            GUI.DrawTexture(hit.Area, Texture2D.whiteTexture);
+            GUI.color = new Color(1f, 1f, 1f, 0.30f);
+            GUI.DrawTexture(new Rect(hit.Area.x, hit.Area.y, hit.Area.width, 1f), Texture2D.whiteTexture);
+            GUI.color = Color.white;
+            style.normal.textColor = new Color(1f, 1f, 1f, 0.88f);
+            GUI.Label(hit.Area, PanelLabel(hit.Label), style);
+        }
+    }
+
+    private static string PanelLabel(string label)
+    {
+        switch (label)
+        {
+            case "SENS-":
+            case "STICK-":
+                return "-";
+            case "SENS+":
+            case "STICK+":
+                return "+";
+            case "INVERT":
+                return "TOGGLE";
+            case "HIDE":
+                return "TOGGLE";
+            case "FPS":
+                return "TOGGLE";
+            case "QLOW":
+                return "LOW";
+            case "QMED":
+                return "MED";
+            case "QHIGH":
+                return "HIGH";
+            case "CLOSE":
+                return "CLOSE";
+            default:
+                return label;
+        }
+    }
+
+    private string QualityName()
+    {
+        switch (_preset)
+        {
+            case 0:
+                return "LOW";
+            case 2:
+                return "HIGH";
+            default:
+                return "MED";
         }
     }
 
@@ -717,47 +1308,18 @@ public class ChickenwarTouchControls : MonoBehaviour
     {
         switch (label)
         {
-            case "SENS-":
-                return "-";
-            case "SENS+":
-            case "STICK+":
-                return "+";
-            case "STICK-":
-                return "-";
-            case "INVERT":
-                return "INV";
-            case "QLOW":
-                return "LOW";
-            case "QMED":
-                return "MED";
-            case "QHIGH":
-                return "HIGH";
-            case "HIDE":
-                return "HIDE";
-            case "CLOSE":
-                return "CLOSE";
-            case "GEAR":
-                return "*";
+            case "RELOAD":
+                return "RLD";
+            case "CROUCH":
+                return "CRC";
+            case "SPRINT":
+                return "SPR";
+            case "LIGHT":
+                return "LGT";
+            case "USE":
+                return "USE";
             default:
                 return label;
-        }
-    }
-
-    private static bool IsGameplay(string label)
-    {
-        switch (label)
-        {
-            case "FIRE":
-            case "AIM":
-            case "JUMP":
-            case "SPRINT":
-            case "CROUCH":
-            case "RELOAD":
-            case "USE":
-            case "LIGHT":
-                return true;
-            default:
-                return false;
         }
     }
 

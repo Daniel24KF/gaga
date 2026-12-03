@@ -50,7 +50,7 @@ env:
   # simply stays as it was.
   TEXTURE_MAX_SIZE: "2048"
   TEXTURE_BUDGET_SECONDS: "1800"
-  PIPELINE_REV: "mobile-v16"
+  PIPELINE_REV: "mobile-v17"
 
 jobs:
   apk:
@@ -705,6 +705,26 @@ jobs:
           restore-keys: |
             unity-project-${{ runner.os }}-${{ env.UNITY_VERSION }}-${{ env.ANDROID_ARCH }}-v2-
 
+      - name: Inventory the payload sources (M4)
+        if: env.DRY_RUN != 'true'
+        run: |
+          set +e
+          echo "--- candidate payload sources ---"
+          for dir in "$PROJECT_PATH/Assets/StreamingAssets" "$PROJECT_PATH/StreamingAssets" \
+                     "$PROJECT_PATH/Assets/Resources" "$PROJECT_PATH/Assets"; do
+            [ -d "$dir" ] || continue
+            total=$(du -sm "$dir" 2>/dev/null | cut -f1)
+            count=$(find "$dir" -type f 2>/dev/null | wc -l)
+            echo "$dir  ${total}MB  ${count} files"
+          done
+          for ext in png jpg bundle unity3d bytes resS assets wav ogg mp4; do
+            size=$(find "$PROJECT_PATH/Assets" -name "*.$ext" -type f -printf '%s\n' 2>/dev/null | awk '{t+=$1} END {printf "%d", t/1048576}')
+            count=$(find "$PROJECT_PATH/Assets" -name "*.$ext" -type f 2>/dev/null | wc -l)
+            [ "${count:-0}" -gt 0 ] && echo "  .$ext  ${size}MB  $count files"
+          done
+          echo "--- end inventory ---"
+          set -e
+
       - name: Shrink the PNG payload (M4, 96 % of the APK lives in assets/)
         if: env.DRY_RUN != 'true'
         run: |
@@ -803,6 +823,16 @@ jobs:
           unzip -l "$APK" 2>/dev/null | sort -k1,1 -rn | head -10 || true
           APK_COMPOSITION=$(unzip -l "$APK" 2>/dev/null | awk 'NR>3 && $4 != "" {split($4,a,"/"); s[a[1]]+=$1} END {for (k in s) printf "%dM %s | ", s[k]/1048576, k}' | sort -rn | head -6 | tr -d '\n')
           echo "::notice title=APK composition::${APK_COMPOSITION:0:900}"
+
+          # The project-side passes (importer settings, PNG rewrite) both proved they are not
+          # aimed at the payload: 419 MB came off disk and the APK did not move. This says
+          # where the bytes actually are, by folder under assets/ and by file.
+          unzip -l "$APK" > /tmp/diag/apk_zip.txt 2>/dev/null || true
+          python3 tools/android/apk_breakdown.py /tmp/diag/apk_zip.txt --top 8 2>&1 | tee -a /tmp/diag/apk_breakdown.log || true
+          APK_FOLDERS=$(grep '^apk_breakdown: group' /tmp/diag/apk_breakdown.log 2>/dev/null | head -6 | sed 's/apk_breakdown: group *//' | tr '\n' '|')
+          echo "::notice title=APK payload folders::${APK_FOLDERS:0:800}"
+          APK_FILES=$(grep '^apk_breakdown: file' /tmp/diag/apk_breakdown.log 2>/dev/null | head -6 | sed 's/apk_breakdown: file *//' | tr '\n' '|')
+          echo "::notice title=APK payload files::${APK_FILES:0:800}"
           ABIS=$(unzip -l "$APK" | awk -F'lib/' '/lib\//{print $2}' | cut -d/ -f1 | sort -u | tr '\n' ' ')
           echo "Native ABIs in APK: ${ABIS:-none}"
           {
