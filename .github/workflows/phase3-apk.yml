@@ -43,7 +43,7 @@ env:
   ANDROID_ARCH: arm64
   # -------------------------------------------------------------------------
   UNITY_ALLOW_SECURITY_ALERT: "1"
-  PIPELINE_REV: "fdlimit-v10"
+  PIPELINE_REV: "touch-v11"
 
 jobs:
   apk:
@@ -579,6 +579,18 @@ jobs:
           }
           CS
           wc -l "$PROJECT_PATH/Assets/Editor/GradleZip64.cs"
+
+      - name: Add touch controls (M3)
+        if: env.DRY_RUN != 'true'
+        run: |
+          # The game reads Keyboard.current / Mouse.current directly (BCKeyInput). Both are
+          # null on a phone, which is why the APK launched but answered no touches. The
+          # overlay creates virtual devices and drives them from the touchscreen, so no game
+          # assembly has to be rewritten.
+          mkdir -p "$PROJECT_PATH/Assets/TouchControls"
+          cp tools/touchcontrols/ChickenwarTouchControls.cs "$PROJECT_PATH/Assets/TouchControls/"
+          grep -c "class ChickenwarTouchControls" "$PROJECT_PATH/Assets/TouchControls/ChickenwarTouchControls.cs"
+          echo "::notice title=Touch controls::overlay staged (virtual Keyboard+Mouse, left stick + look + 9 buttons)"
 
       - name: Repair illegal type references (UnityLinker blocker)
         if: env.DRY_RUN != 'true'
