@@ -114,6 +114,23 @@ instead of guessed.
 
 | (M3 work, commit `touch-v11`) | M3 touch controls | **ready to build** | New step 21 stages `tools/touchcontrols/ChickenwarTouchControls.cs` into `Assets/TouchControls/` so it compiles into Unity's own `Assembly-CSharp` (no game assembly is patched). At `AfterSceneLoad` it creates a virtual `Keyboard` and `Mouse` **only if the real ones are missing**, then drives them from the touchscreen: left thumb area = analog stick -> W/A/S/D (+arrow keys), the rest of the screen = drag -> mouse delta (look), bottom-right = FIRE / AIM / JUMP / SPRINT / CROUCH / RELOAD / USE / LIGHT with MENU top-right. Events go in through `InputSystem.QueueStateEvent` (mouse position + buttons, keyboard state), so the game sees ordinary device input. Drawing is IMGUI (`OnGUI`) - no canvas, no EventSystem, no uGUI dependency, and legacy `Input` is never used. Any exception disables the overlay once instead of spamming per frame. |
 
+
+### M3/M4 mobile pass (pipeline revision `mobile-v13`)
+
+**Camera threw no rotation.** The first overlay moved the virtual mouse *position* and assumed the Input System would derive `Mouse.delta`. It does not - `delta` is a `MouseState` field that the native backend fills in, so a synthesised mouse has to set it. `MouseState` is now queued every frame with `position`, `delta`, `scroll` and the button bits, which is exactly what the game's `BCKeyInput.Look` polls (`delta * 0.075`). Swipe-to-look now runs continuously while the finger is down, is clamped per frame (no jumps), has a small deadzone (no jitter) and an optional invert.
+
+**Controls rework** (`tools/touchcontrols/ChickenwarTouchControls.cs`):
+* every finger gets a stable role the moment it lands - move, look or button - so stick and camera never fight and a button press can never rotate the camera;
+* gameplay buttons are *holds* re-applied each frame, panel buttons are *taps* applied once (a stuck-key bug in the previous version kept `Space`/`C`/`R` pressed forever);
+* left stick with a fixed origin (stable diagonals) plus arrow keys, right side drag for look, FIRE/AIM/JUMP/SPRINT/CROUCH/RELOAD/USE/LIGHT, all sized from `min(width,height)` so any aspect ratio works;
+* settings panel (gear): look sensitivity, stick size, invert Y, graphics preset, hide controls - persisted in `PlayerPrefs`;
+* an FPS readout, and the whole layer stays dormant when a real keyboard and mouse are present, so PC controls are preserved;
+* no per-frame allocations in the hot path (cached sets/lists), because IL2CPP's Boehm GC turns garbage into visible hitches.
+
+**Performance**: `vSyncCount = 0`, 60 fps target, MSAA off, realtime reflection probes off, soft particles off, LOD bias 1, `Screen.sleepTimeout = NeverSleep`. Three presets - Low (70 % render scale, no shadows, half-res textures), Medium (85 %, hard shadows @30 m), High (native, soft shadows @45 m) - switchable in game and remembered.
+
+**Textures** (`tools/android/TextureOptimizer.cs`, staged into `Assets/Editor`): rewrites Android import settings once before the build - ETC2 RGBA8, 2048 px cap, mipmaps for 3D textures only - while excluding lightmaps, cookies, terrain splat/control maps and Editor assets. A 30-minute budget terminates the pass early and leaves the rest untouched, so the build always wins. Expected effect: APK far below 2.78 GB and much lower texture bandwidth. Rollback is a single env change (`TEXTURE_MAX_SIZE`, `TEXTURE_BUDGET_SECONDS`).
+
 ### Caching (added 2026-12-02, pipeline revision `cache-v8`)
 
 Measured from run `46853077994` (step timings via the Actions API): the reconstruction half of the job is cheap - `Install Unity and Android support` 2.2 min thanks to `cache-installation: true` (Unity 6 editor *and* its Android module, i.e. the SDK/NDK/OpenJDK under `PlaybackEngines/AndroidPlayer`, are already cached), `AssetRipper export` 3.6 min, archive fetch 0.5 min, everything else seconds - while `Build Android APK on host` dominates at 59.6 min.

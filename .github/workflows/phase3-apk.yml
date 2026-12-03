@@ -43,7 +43,14 @@ env:
   ANDROID_ARCH: arm64
   # -------------------------------------------------------------------------
   UNITY_ALLOW_SECURITY_ALERT: "1"
-  PIPELINE_REV: "touch-v12"
+  # ---- M4 texture pass ---------------------------------------------------
+  # AssetRipper exports PC import settings (uncompressed, up to 4K, no mipmaps), which is
+  # why the first APK was 2.78 GB. ETC2 + a 2048 cap + mipmaps cuts that hard while staying
+  # visually close. The time budget keeps the build the priority: whatever is not converted
+  # simply stays as it was.
+  TEXTURE_MAX_SIZE: "2048"
+  TEXTURE_BUDGET_SECONDS: "1800"
+  PIPELINE_REV: "mobile-v13"
 
 jobs:
   apk:
@@ -479,6 +486,17 @@ jobs:
                       EditorUserBuildSettings.buildAppBundle = false;
                       Debug.Log($"Target arch={arch} backend={PlayerSettings.GetScriptingBackend(NamedBuildTarget.Android)}");
 
+                      // M4: Android texture import pass. Bounded by a time budget so the
+                      // build always wins over an unfinished reimport.
+                      int maxSize = 2048;
+                      int budget = 1800;
+                      int.TryParse(Environment.GetEnvironmentVariable("TEXTURE_MAX_SIZE"), out maxSize);
+                      int.TryParse(Environment.GetEnvironmentVariable("TEXTURE_BUDGET_SECONDS"), out budget);
+                      if (maxSize <= 0) { maxSize = 2048; }
+                      if (budget <= 0) { budget = 1800; }
+                      TextureOptimizer.Optimize(maxSize, budget);
+                      AssetDatabase.SaveAssets();
+
                       string[] scenes = AssetDatabase.FindAssets("t:Scene", new[] { "Assets/scenes" })
                           .Select(AssetDatabase.GUIDToAssetPath)
                           .Where(p => p.EndsWith(".unity"))
@@ -589,6 +607,9 @@ jobs:
           # assembly has to be rewritten.
           mkdir -p "$PROJECT_PATH/Assets/TouchControls"
           cp tools/touchcontrols/ChickenwarTouchControls.cs "$PROJECT_PATH/Assets/TouchControls/"
+          mkdir -p "$PROJECT_PATH/Assets/Editor"
+          cp tools/android/TextureOptimizer.cs "$PROJECT_PATH/Assets/Editor/"
+          grep -c "class TextureOptimizer" "$PROJECT_PATH/Assets/Editor/TextureOptimizer.cs"
           grep -c "class ChickenwarTouchControls" "$PROJECT_PATH/Assets/TouchControls/ChickenwarTouchControls.cs"
           echo "::notice title=Touch controls::overlay staged (virtual Keyboard+Mouse, left stick + look + 9 buttons)"
 
