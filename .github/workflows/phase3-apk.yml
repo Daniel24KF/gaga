@@ -50,6 +50,13 @@ env:
   # simply stays as it was.
   TEXTURE_MAX_SIZE: "2048"
   TEXTURE_BUDGET_SECONDS: "1800"
+  # Content switches. The original game deploys immediately - no routing wait - and the
+  # reconstructed build stalls at "Preparing routes...", which means something we changed in
+  # the content is what the generator is choking on. These two switches exist so that claim
+  # can be tested instead of argued: set both to "false" and the exact same code ships with
+  # AssetRipper's assets untouched.
+  TEXTURE_PASS: "false"
+  PNG_PASS: "false"
   PIPELINE_REV: "mobile-v19"
 
 jobs:
@@ -524,8 +531,15 @@ jobs:
                       int.TryParse(Environment.GetEnvironmentVariable("TEXTURE_BUDGET_SECONDS"), out budget);
                       if (maxSize <= 0) { maxSize = 2048; }
                       if (budget <= 0) { budget = 1800; }
-                      TextureOptimizer.Optimize(maxSize, budget);
-                      AssetDatabase.SaveAssets();
+                      if (Environment.GetEnvironmentVariable("TEXTURE_PASS") == "false")
+                      {
+                          Debug.Log("TEXTURES: pass disabled (TEXTURE_PASS=false)");
+                      }
+                      else
+                      {
+                          TextureOptimizer.Optimize(maxSize, budget);
+                          AssetDatabase.SaveAssets();
+                      }
 
                       string[] scenes = AssetDatabase.FindAssets("t:Scene", new[] { "Assets/scenes" })
                           .Select(AssetDatabase.GUIDToAssetPath)
@@ -749,7 +763,7 @@ jobs:
           set -e
 
       - name: Shrink the PNG payload (M4, 96 % of the APK lives in assets/)
-        if: env.DRY_RUN != 'true'
+        if: env.DRY_RUN != 'true' && env.PNG_PASS != 'false'
         run: |
           set +e
           python3 -m pip install --quiet --break-system-packages pillow 2>&1 | tail -2
