@@ -50,7 +50,7 @@ env:
   # simply stays as it was.
   TEXTURE_MAX_SIZE: "2048"
   TEXTURE_BUDGET_SECONDS: "1800"
-  PIPELINE_REV: "mobile-v18"
+  PIPELINE_REV: "mobile-v19"
 
 jobs:
   apk:
@@ -497,6 +497,16 @@ jobs:
                       // "android.defaultConfig.versionCode is set to 0, but it should be a
                       // positive integer" (run 46867182345) - AssetRipper's exported
                       // ProjectSettings carry no bundle version at all.
+                      // Landscape only. The screenshot showed the game rendering as a
+                      // letterboxed strip in the middle of a portrait screen: this is a
+                      // desktop FPS whose camera is composed for a wide frame, so portrait
+                      // wastes two thirds of the display and shrinks every control.
+                      PlayerSettings.defaultInterfaceOrientation = UIOrientation.LandscapeLeft;
+                      PlayerSettings.allowedAutorotateToPortrait = false;
+                      PlayerSettings.allowedAutorotateToPortraitUpsideDown = false;
+                      PlayerSettings.allowedAutorotateToLandscapeLeft = true;
+                      PlayerSettings.allowedAutorotateToLandscapeRight = true;
+
                       PlayerSettings.bundleVersion = "1.0.0";
                       PlayerSettings.Android.bundleVersionCode = 1;
                       PlayerSettings.Android.minSdkVersion = AndroidSdkVersions.AndroidApiLevel24;
@@ -734,6 +744,7 @@ jobs:
             count=$(find "$PROJECT_PATH/Assets" -name "*.$ext" -type f 2>/dev/null | wc -l)
             [ "${count:-0}" -gt 0 ] && echo "  .$ext  ${size}MB  $count files"
           done
+          python3 tools/android/classify_assets.py "$PROJECT_PATH/Assets" --top 8 2>&1 | tail -n 12 || true
           echo "--- end inventory ---"
           set -e
 

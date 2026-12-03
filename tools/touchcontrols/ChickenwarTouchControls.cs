@@ -185,9 +185,39 @@ public class ChickenwarTouchControls : MonoBehaviour
         Application.targetFrameRate = 60;
         QualitySettings.vSyncCount = 0;
         Screen.sleepTimeout = SleepTimeout.NeverSleep;
+        ForceLandscape();
         EnterImmersive();
 
         ApplyPreset(_preset, false);
+    }
+
+    // This is a desktop FPS composed for a wide frame. The device screenshot showed it
+    // rendering as a letterboxed strip in the middle of a portrait screen, which wastes two
+    // thirds of the display and shrinks every control into a few pixels. The build settings
+    // ask for landscape too; this enforces it even if the manifest disagrees, and re-applies
+    // it if the user rotates.
+    private static void ForceLandscape()
+    {
+        try
+        {
+            Screen.autorotateToPortrait = false;
+            Screen.autorotateToPortraitUpsideDown = false;
+            Screen.autorotateToLandscapeLeft = true;
+            Screen.autorotateToLandscapeRight = true;
+            Screen.orientation = ScreenOrientation.SensorLandscape;
+        }
+        catch (System.Exception exception)
+        {
+            Debug.LogWarning("CHICKENWAR orientation lock failed: " + exception.Message);
+        }
+    }
+
+    private void OnApplicationFocus(bool focused)
+    {
+        if (focused && Screen.width < Screen.height)
+        {
+            ForceLandscape();
+        }
     }
 
     // The screenshot showed Android's shade pulled down over the game: a look-swipe that
@@ -1471,6 +1501,35 @@ public class ChickenwarDiagnostics : MonoBehaviour
         }
 
         _lines.Enqueue(System.DateTime.UtcNow.ToString("HH:mm:ss") + " " + line);
+    }
+
+    // This is a desktop FPS composed for a wide frame. The device screenshot showed it
+    // rendering as a letterboxed strip in the middle of a portrait screen, which wastes two
+    // thirds of the display and shrinks every control into a few pixels. The build settings
+    // ask for landscape too; this enforces it even if the manifest disagrees, and re-applies
+    // it if the user rotates.
+    private static void ForceLandscape()
+    {
+        try
+        {
+            Screen.autorotateToPortrait = false;
+            Screen.autorotateToPortraitUpsideDown = false;
+            Screen.autorotateToLandscapeLeft = true;
+            Screen.autorotateToLandscapeRight = true;
+            Screen.orientation = ScreenOrientation.SensorLandscape;
+        }
+        catch (System.Exception exception)
+        {
+            Debug.LogWarning("CHICKENWAR orientation lock failed: " + exception.Message);
+        }
+    }
+
+    private void OnApplicationFocus(bool focused)
+    {
+        if (focused && Screen.width < Screen.height)
+        {
+            ForceLandscape();
+        }
     }
 
     // The screenshot showed Android's shade pulled down over the game: a look-swipe that
