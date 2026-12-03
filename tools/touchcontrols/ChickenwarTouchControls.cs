@@ -191,7 +191,7 @@ public class ChickenwarTouchControls : MonoBehaviour
         for (int index = 0; index < touchscreen.touches.Count; index++)
         {
             var touch = touchscreen.touches[index];
-            if (!touch.isPressed)
+            if (!touch.press.isPressed)
             {
                 continue;
             }
