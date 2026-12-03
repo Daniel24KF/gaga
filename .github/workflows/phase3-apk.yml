@@ -43,7 +43,7 @@ env:
   ANDROID_ARCH: arm64
   # -------------------------------------------------------------------------
   UNITY_ALLOW_SECURITY_ALERT: "1"
-  PIPELINE_REV: "touch-v11"
+  PIPELINE_REV: "touch-v12"
 
 jobs:
   apk:
