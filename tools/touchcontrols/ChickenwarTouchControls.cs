@@ -204,7 +204,10 @@ public class ChickenwarTouchControls : MonoBehaviour
             Screen.autorotateToPortraitUpsideDown = false;
             Screen.autorotateToLandscapeLeft = true;
             Screen.autorotateToLandscapeRight = true;
-            Screen.orientation = ScreenOrientation.SensorLandscape;
+            // Unity has no SensorLandscape value (that is the Android SDK's): AutoRotation
+            // restricted to the two landscape flags *is* sensor landscape, and it is the only
+            // spelling that compiles here - CS0117 killed run 47128752880.
+            Screen.orientation = ScreenOrientation.AutoRotation;
         }
         catch (System.Exception exception)
         {
@@ -1516,7 +1519,10 @@ public class ChickenwarDiagnostics : MonoBehaviour
             Screen.autorotateToPortraitUpsideDown = false;
             Screen.autorotateToLandscapeLeft = true;
             Screen.autorotateToLandscapeRight = true;
-            Screen.orientation = ScreenOrientation.SensorLandscape;
+            // Unity has no SensorLandscape value (that is the Android SDK's): AutoRotation
+            // restricted to the two landscape flags *is* sensor landscape, and it is the only
+            // spelling that compiles here - CS0117 killed run 47128752880.
+            Screen.orientation = ScreenOrientation.AutoRotation;
         }
         catch (System.Exception exception)
         {
