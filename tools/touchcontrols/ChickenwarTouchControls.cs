@@ -140,6 +140,7 @@ public class ChickenwarTouchControls : MonoBehaviour
     private bool _menuActive;
     private float _menuScanAt;
     private int _menuButtons;
+    private int _menuLabels;
 
     // settings bridge
     private Button _settingsButton;
@@ -331,6 +332,39 @@ public class ChickenwarTouchControls : MonoBehaviour
         _menuScanAt = Time.unscaledTime + 0.35f;
         _menuActive = false;
         _menuButtons = 0;
+        _menuLabels = 0;
+
+        // UAV/UGUI Button is not what this game uses: three separate searches of its code
+        // found no Button.interactable anywhere, and the run 47235593386 trace confirmed
+        // label_hits=0 and interactable_sites=0. Whatever draws this UI, the *words* are the
+        // reliable signal, so detection reads every visible Text and TMP label instead.
+        Text[] texts = Resources.FindObjectsOfTypeAll<Text>();
+        for (int index = 0; index < texts.Length; index++)
+        {
+            Text label = texts[index];
+            if (label == null || !label.isActiveAndEnabled || string.IsNullOrEmpty(label.text))
+            {
+                continue;
+            }
+
+            Canvas owner = label.GetComponentInParent<Canvas>();
+            if (owner == null || !owner.isActiveAndEnabled)
+            {
+                continue;
+            }
+
+            _menuLabels++;
+            string content = label.text.ToUpperInvariant();
+            if (content.Contains("DEPLOY") || content.Contains("MAIN MENU") || content.Contains("SETTINGS")
+                || content.Contains("LOADOUT") || content.Contains("DEPLOYMENT") || content.Contains("BACK")
+                || content.Contains("SELECT") || content.Contains("EQUIPPED") || content.Contains("SECONDARY")
+                || content.Contains("PREPARING") || content.Contains("TICKETS") || content.Contains("INFANTRY"))
+            {
+                _menuActive = true;
+            }
+        }
+
+        ScanTmpLabels();
 
         Button[] buttons = Resources.FindObjectsOfTypeAll<Button>();
         for (int index = 0; index < buttons.Length; index++)
@@ -378,12 +412,50 @@ public class ChickenwarTouchControls : MonoBehaviour
         // A grid of cards is a menu even when none of its labels is a word we know. The old
         // rule also required an unlocked cursor, which excluded every screen that drives its
         // own hover cursor - all of them, in practice.
-        if (_menuButtons >= 3)
+        // A dozen labels on screen is a menu screen, whatever draws it.
+        if (_menuButtons >= 3 || _menuLabels >= 4)
         {
             _menuActive = true;
         }
 
         HookSettings();
+    }
+
+    private void ScanTmpLabels()
+    {
+        // TMP is reached by reflection for the same reason as before: no compile-time
+        // dependency on an assembly the project may not ship.
+        Object[] all = Resources.FindObjectsOfTypeAll(typeof(MonoBehaviour));
+        for (int index = 0; index < all.Length; index++)
+        {
+            MonoBehaviour behaviour = all[index] as MonoBehaviour;
+            if (behaviour == null || !behaviour.isActiveAndEnabled)
+            {
+                continue;
+            }
+
+            System.Type type = behaviour.GetType();
+            if (type.Name != "TextMeshProUGUI" && type.Name != "TMP_Text" && type.Name != "TextMeshPro")
+            {
+                continue;
+            }
+
+            System.Reflection.PropertyInfo textProperty = type.GetProperty("text");
+            if (textProperty == null || !(textProperty.GetValue(behaviour, null) is string value)
+                || string.IsNullOrEmpty(value))
+            {
+                continue;
+            }
+
+            _menuLabels++;
+            string content = value.ToUpperInvariant();
+            if (content.Contains("DEPLOY") || content.Contains("MAIN MENU") || content.Contains("SETTINGS")
+                || content.Contains("LOADOUT") || content.Contains("BACK") || content.Contains("SELECT")
+                || content.Contains("EQUIPPED") || content.Contains("PREPARING"))
+            {
+                _menuActive = true;
+            }
+        }
     }
 
     private static string LabelOf(GameObject owner)
@@ -728,6 +800,59 @@ public class ChickenwarTouchControls : MonoBehaviour
         return null;
     }
 
+    // Selectable covers UGUI Buttons and sliders. This game's screens are built from
+    // something else - the run 47235593386 trace found no Button.interactable anywhere in its
+    // code - so the question is asked of the event interfaces instead, which is what a click
+    // actually needs.
+    private bool ClickableUiUnder(Vector2 screen)
+    {
+        if (EventSystem.current == null)
+        {
+            return false;
+        }
+
+        if (_pointerData == null)
+        {
+            _pointerData = new PointerEventData(EventSystem.current);
+        }
+
+        _pointerData.position = screen;
+        _raycastResults.Clear();
+        EventSystem.current.RaycastAll(_pointerData, _raycastResults);
+        for (int index = 0; index < _raycastResults.Count; index++)
+        {
+            GameObject owner = _raycastResults[index].gameObject;
+            if (owner == null)
+            {
+                continue;
+            }
+
+            if (owner.GetComponentInParent<Selectable>() != null)
+            {
+                return true;
+            }
+
+            MonoBehaviour[] behaviours = owner.GetComponentsInParent<MonoBehaviour>();
+            for (int behaviour = 0; behaviour < behaviours.Length; behaviour++)
+            {
+                MonoBehaviour candidate = behaviours[behaviour];
+                if (candidate == null)
+                {
+                    continue;
+                }
+
+                if (candidate is IPointerClickHandler || candidate is IPointerDownHandler
+                    || candidate is IPointerUpHandler || candidate is ISubmitHandler
+                    || candidate.name.ToLowerInvariant().Contains("button"))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
     private Selectable UiUnder(Vector2 screen)
     {
         if (EventSystem.current == null)
@@ -900,7 +1025,7 @@ public class ChickenwarTouchControls : MonoBehaviour
         // menu is open" was wrong on the weapon screen, where the labels are SELECT / BACK /
         // Equipped and nothing the gate recognised, so every card tap was stolen.
         Selectable under = UiUnder(screen);
-        if (under != null)
+        if (under != null || ClickableUiUnder(screen))
         {
             _uiTouch = id;
             _uiPosition = screen;
@@ -1663,6 +1788,52 @@ public class ChickenwarDiagnostics : MonoBehaviour
             _probes.Add("last: " + (_lastException.Length > 160 ? _lastException.Substring(0, 160) : _lastException));
         }
 
+        // Which object actually owns the stall text, and what is attached to it. This is the
+        // question the pipeline could not answer: label_hits=0 in scenes and prefabs, no
+        // Button.interactable anywhere in the code, so the label has to be found at runtime.
+        try
+        {
+            UnityEngine.UI.Text[] labels = Resources.FindObjectsOfTypeAll<UnityEngine.UI.Text>();
+            for (int index = 0; index < labels.Length; index++)
+            {
+                UnityEngine.UI.Text label = labels[index];
+                if (label == null || !label.isActiveAndEnabled || string.IsNullOrEmpty(label.text)
+                    || label.text.Length > 64)
+                {
+                    continue;
+                }
+
+                string lowered = label.text.ToLowerInvariant();
+                if (!lowered.Contains("repar") && !lowered.Contains("oute") && !lowered.Contains("deploy"))
+                {
+                    continue;
+                }
+
+                System.Text.StringBuilder who = new System.Text.StringBuilder("label '");
+                who.Append(label.text).Append("' on ").Append(Path(label.transform));
+                Component[] components = label.GetComponents<Component>();
+                who.Append(" +[");
+                for (int component = 0; component < components.Length; component++)
+                {
+                    if (components[component] != null)
+                    {
+                        who.Append(components[component].GetType().Name).Append(' ');
+                    }
+                }
+
+                who.Append(']');
+                _probes.Add(who.ToString());
+                if (_probes.Count > 16)
+                {
+                    break;
+                }
+            }
+        }
+        catch (System.Exception exception)
+        {
+            _probes.Add("label probe failed: " + exception.GetType().Name);
+        }
+
         try
         {
             UnityEngine.UI.Button[] buttons = Resources.FindObjectsOfTypeAll<UnityEngine.UI.Button>();
@@ -1739,6 +1910,21 @@ public class ChickenwarDiagnostics : MonoBehaviour
         }
 
         Append("DIAG probe: " + string.Join(" | ", _probes.ToArray()));
+    }
+
+    private static string Path(Transform transform)
+    {
+        System.Text.StringBuilder builder = new System.Text.StringBuilder(transform.name);
+        Transform parent = transform.parent;
+        int depth = 0;
+        while (parent != null && depth < 6)
+        {
+            builder.Insert(0, parent.name + "/");
+            parent = parent.parent;
+            depth++;
+        }
+
+        return builder.ToString();
     }
 
     private static string Label(GameObject owner)
