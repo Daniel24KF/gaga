@@ -57,7 +57,8 @@ env:
   # AssetRipper's assets untouched.
   TEXTURE_PASS: "false"
   PNG_PASS: "false"
-  PIPELINE_REV: "mobile-v30"
+  TEXTURE_META_PASS: "true"
+  PIPELINE_REV: "mobile-v31"
 
 jobs:
   apk:
@@ -807,6 +808,20 @@ jobs:
           python3 tools/android/lighting_audit.py "$PROJECT_PATH/Assets" --project "$PROJECT_PATH" --top 4 2>&1 | tee /tmp/diag/lighting_audit.log | tail -n 3 || true
           grep -m1 '^light_audit:' /tmp/diag/lighting_audit.log | cut -c1-350 | sed 's/^/::notice title=Lighting audit::/' || true
           echo "--- end inventory ---"
+          set -e
+
+      - name: Cap imported texture size (metadata only, no pixel data)
+        if: env.DRY_RUN != 'true' && env.TEXTURE_META_PASS != 'false'
+        run: |
+          set +e
+          # Run 44's audit: 3778 images, 5051 MB of source, nearly all capped at 2048, all
+          # already set to compressed. Memory is count times area, so the cap is the lever.
+          # This edits .meta files only - no image is resampled, so nothing that samples a
+          # texture can receive corrupted data, which is what broke deployment before.
+          python3 tools/android/texture_meta_cap.py "$PROJECT_PATH/Assets" --target 1024 --top 6 \
+            2>&1 | tee /tmp/diag/texture_meta_cap.log | tail -n 3
+          grep -m1 '^tex_meta_cap:' /tmp/diag/texture_meta_cap.log | cut -c1-320 \
+            | sed 's/^/::notice title=Texture meta cap::/' || true
           set -e
 
       - name: Shrink the PNG payload (M4, 96 % of the APK lives in assets/)

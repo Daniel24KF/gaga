@@ -84,6 +84,7 @@ public class ChickenwarTouchControls : MonoBehaviour
     private const string PrefMipLimit = "cw_mip_limit";
     private const string PrefResTarget = "cw_res_target";
     private const string PrefShadows = "cw_shadows";
+    private const string PrefSkyLight = "cw_sky_light";
     private const string PrefStick = "cw_stick_scale";
     private const string PrefPreset = "cw_quality";
     private const string PrefHidden = "cw_hidden";
@@ -148,6 +149,8 @@ public class ChickenwarTouchControls : MonoBehaviour
     private int _mipLimit;
     private int _resTarget;
     private bool _shadows = true;
+    private bool _skyLight = true;
+    private string _lightingScene;
     private float _autoAt;
     private int _autoStrikes;
     private bool _hidden;
@@ -185,7 +188,7 @@ public class ChickenwarTouchControls : MonoBehaviour
     private static readonly string[] PanelCaptions =
     {
         "LOOK X", "LOOK Y", "MOVE X", "MOVE Y", "RESOLUTION", "RENDER SCALE",
-        "MIPMAP LIMIT", "SHADOWS", "QUALITY", "SENSITIVITY", "CONTROLS",
+        "MIPMAP LIMIT", "SHADOWS", "QUALITY", "SENSITIVITY", "CONTROLS", "SKY LIGHT",
     };
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
@@ -237,6 +240,7 @@ public class ChickenwarTouchControls : MonoBehaviour
         _mipLimit = PlayerPrefs.GetInt(PrefMipLimit, 1);
         _resTarget = PlayerPrefs.GetInt(PrefResTarget, 0);
         _shadows = PlayerPrefs.GetInt(PrefShadows, 1) == 1;
+        _skyLight = PlayerPrefs.GetInt(PrefSkyLight, 1) == 1;
         _stickScale = PlayerPrefs.GetFloat(PrefStick, 1f);
         _preset = PlayerPrefs.GetInt(PrefPreset, 1);
         _hidden = PlayerPrefs.GetInt(PrefHidden, 0) == 1;
@@ -329,6 +333,10 @@ public class ChickenwarTouchControls : MonoBehaviour
         {
             Pump();
             AutoScale();
+            if (_lightingScene != UnityEngine.SceneManagement.SceneManager.GetActiveScene().name)
+            {
+                ApplySkyLighting();
+            }
         }
         catch (System.Exception exception)
         {
@@ -926,6 +934,49 @@ public class ChickenwarTouchControls : MonoBehaviour
         }
     }
 
+    // The lighting audit on run 44 says the reconstruction has no lightmaps at all
+    // (lightmaps=0, lightingData=0). Surfaces therefore receive only a flat ambient term, which
+    // is exactly what "ugly lighting on trees" looks like in practice. Skybox ambient plus
+    // skybox reflections restore the depth the bake used to carry, at no per-frame cost - unlike
+    // the ambient occlusion being suggested, which would add milliseconds and darken everything.
+    private void ApplySkyLighting()
+    {
+        _lightingScene = UnityEngine.SceneManagement.SceneManager.GetActiveScene().name;
+        if (!_skyLight)
+        {
+            return;
+        }
+
+        try
+        {
+            if (LightmapSettings.lightmaps != null && LightmapSettings.lightmaps.Length > 0)
+            {
+                return; // real baked data is present: leave the scene exactly as authored
+            }
+
+            RenderSettings.ambientMode = UnityEngine.Rendering.AmbientMode.Skybox;
+            RenderSettings.ambientIntensity = 1f;
+            RenderSettings.defaultReflectionMode = UnityEngine.Rendering.DefaultReflectionMode.Skybox;
+            RenderSettings.reflectionIntensity = 1f;
+            Log("lighting: no lightmaps in " + _lightingScene + ", sky ambient + sky reflections");
+        }
+        catch (System.Exception exception)
+        {
+            Log("lighting: sky pass skipped - " + exception.Message);
+        }
+    }
+
+    private void ToggleSkyLight()
+    {
+        _skyLight = !_skyLight;
+        PlayerPrefs.SetInt(PrefSkyLight, _skyLight ? 1 : 0);
+        PlayerPrefs.Save();
+        if (_skyLight)
+        {
+            ApplySkyLighting();
+        }
+    }
+
     private void ChangeMipLimit(int delta)
     {
         _mipLimit = Mathf.Clamp(_mipLimit + delta, 0, 3);
@@ -1039,8 +1090,8 @@ public class ChickenwarTouchControls : MonoBehaviour
         return new Rect((Screen.width - width) * 0.5f, (Screen.height - height) * 0.5f, width, height);
     }
 
-    private const int PanelRows = 11;
-    private const float PanelRowHeight = 0.082f;
+    private const int PanelRows = 12;
+    private const float PanelRowHeight = 0.075f;
 
     private void PanelButton(Rect panel, int row, int column, int count, string label, float widthFactor)
     {
@@ -1089,6 +1140,8 @@ public class ChickenwarTouchControls : MonoBehaviour
         PanelButton(panel, 10, 0, 3, "HIDE", 0.075f);
         PanelButton(panel, 10, 1, 3, "FPS", 0.075f);
         PanelButton(panel, 10, 2, 3, "STICK+", 0.075f);
+        PanelButton(panel, 11, 0, 2, "SKYOFF", 0.085f);
+        PanelButton(panel, 11, 1, 2, "SKYON", 0.085f);
 
         float height = panel.height * PanelRowHeight * 0.7f;
         AddHit("CLOSE", new Rect(panel.xMax - panel.width * 0.18f, panel.yMax - panel.height * 0.064f,
@@ -1606,6 +1659,18 @@ public class ChickenwarTouchControls : MonoBehaviour
             case "RNAT":
                 SetResolution(0);
                 break;
+            case "SKYOFF":
+                if (_skyLight)
+                {
+                    ToggleSkyLight();
+                }
+                break;
+            case "SKYON":
+                if (!_skyLight)
+                {
+                    ToggleSkyLight();
+                }
+                break;
             case "SHOFF":
                 if (_shadows)
                 {
@@ -1988,7 +2053,7 @@ public class ChickenwarTouchControls : MonoBehaviour
             SignName(_signLookX), SignName(_signLookY), SignName(_signMoveX), SignName(_signMoveY),
             ResolutionName(), _renderScale.ToString("0.00"),
             _mipLimit.ToString(), _shadows ? "ON" : "OFF", QualityName(),
-            _sens.ToString("0.00"), _hidden ? "HIDDEN" : "SHOWN",
+            _sens.ToString("0.00"), _hidden ? "HIDDEN" : "SHOWN", _skyLight ? "ON" : "OFF",
         };
 
         style.normal.textColor = new Color(1f, 1f, 1f, 0.52f);
@@ -2043,6 +2108,10 @@ public class ChickenwarTouchControls : MonoBehaviour
                 return "-";
             case "STICK+":
                 return "+";
+            case "SKYOFF":
+                return "OFF";
+            case "SKYON":
+                return "ON";
             case "SHOFF":
                 return "OFF";
             case "SHON":
