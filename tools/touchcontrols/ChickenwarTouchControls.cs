@@ -72,8 +72,14 @@ public class ChickenwarTouchControls : MonoBehaviour
     private const float LookDeadzone = 1.5f;       // px, kills jitter on a resting finger
     private const float MaxLookStep = 160f;        // px per frame, kills swipe jumps
     private const string PrefSens = "cw_look_sens";
-    private const string PrefInvert = "cw_invert_y";
-    private const string PrefInvertX = "cw_invert_x";
+    // Four independent direction signs. The camera and the stick are separate systems and
+    // sharing one flag between them is exactly how fixing the camera broke the stick.
+    private const string PrefSignLookX = "cw_sign_look_x";
+    private const string PrefSignLookY = "cw_sign_look_y";
+    private const string PrefSignMoveX = "cw_sign_move_x";
+    private const string PrefSignMoveY = "cw_sign_move_y";
+    private const string PrefScale = "cw_render_scale";
+    private const string PrefMipLimit = "cw_mip_limit";
     private const string PrefStick = "cw_stick_scale";
     private const string PrefPreset = "cw_quality";
     private const string PrefHidden = "cw_hidden";
@@ -124,8 +130,12 @@ public class ChickenwarTouchControls : MonoBehaviour
 
     private float _sens = 1f;
     private float _stickScale = 1f;
-    private bool _invertY;
-    private bool _invertX;
+    private int _signLookX = -1;
+    private int _signLookY = -1;
+    private int _signMoveX = 1;
+    private int _signMoveY = -1;
+    private float _renderScale = 1f;
+    private int _mipLimit;
     private bool _hidden;
     private bool _panelOpen;
     private bool _showFps;
@@ -160,7 +170,8 @@ public class ChickenwarTouchControls : MonoBehaviour
 
     private static readonly string[] PanelCaptions =
     {
-        "SENSITIVITY", "STICK SIZE", "INVERT Y", "HIDE CONTROLS", "FPS COUNTER", "QUALITY",
+        "LOOK X", "LOOK Y", "MOVE X", "MOVE Y", "SENSITIVITY", "STICK SIZE",
+        "RENDER SCALE", "MIPMAP LIMIT", "QUALITY", "CONTROLS",
     };
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
@@ -182,11 +193,16 @@ public class ChickenwarTouchControls : MonoBehaviour
     {
         _instance = this;
         _sens = PlayerPrefs.GetFloat(PrefSens, 1f);
-        // Device report: swiping rotates the view the wrong way. The game adds Mouse.delta to
-        // its own yaw/pitch, so the sign that feels natural is the opposite of a raw drag -
-        // default to flipped on both axes and let the panel turn it off.
-        _invertY = PlayerPrefs.GetInt(PrefInvert, 1) == 1;
-        _invertX = PlayerPrefs.GetInt(PrefInvertX, 1) == 1;
+        // Defaults come from what two device reports said, not from theory: drag-right turns
+        // the camera the wrong way on both axes, and pushing the stick forward walks backward.
+        // The panel carries one switch per axis, and the values are written to the log so the
+        // next report is a number instead of a sentence.
+        _signLookX = LoadSign(PrefSignLookX, -1);
+        _signLookY = LoadSign(PrefSignLookY, -1);
+        _signMoveX = LoadSign(PrefSignMoveX, 1);
+        _signMoveY = LoadSign(PrefSignMoveY, -1);
+        _renderScale = PlayerPrefs.GetFloat(PrefScale, 1f);
+        _mipLimit = PlayerPrefs.GetInt(PrefMipLimit, 0);
         _stickScale = PlayerPrefs.GetFloat(PrefStick, 1f);
         _preset = PlayerPrefs.GetInt(PrefPreset, 1);
         _hidden = PlayerPrefs.GetInt(PrefHidden, 0) == 1;
@@ -195,6 +211,8 @@ public class ChickenwarTouchControls : MonoBehaviour
         Application.targetFrameRate = 60;
         QualitySettings.vSyncCount = 0;
         Screen.sleepTimeout = SleepTimeout.NeverSleep;
+        ApplyRenderScale();
+        ApplyMipLimit();
         ForceLandscape();
         EnterImmersive();
 
@@ -667,7 +685,9 @@ public class ChickenwarTouchControls : MonoBehaviour
         Row(panel.transform, font, "TOUCH  SENSITIVITY", -0.1f);
         RowButton(panel.transform, font, "-", 0.40f, 0f, () => ChangeSensitivity(-0.15f));
         RowButton(panel.transform, font, "+", 0.62f, 0f, () => ChangeSensitivity(0.15f));
-        RowButton(panel.transform, font, "INVERT", 0.84f, 0f, ToggleInvert);
+        RowButton(panel.transform, font, "LOOK X", 0.46f, 0f, FlipLookX);
+        RowButton(panel.transform, font, "LOOK Y", 0.65f, 0f, FlipLookY);
+        RowButton(panel.transform, font, "MOVE X", 0.84f, 0f, FlipMoveX);
 
         Row(panel.transform, font, "GRAPHICS", 0.30f);
         RowButton(panel.transform, font, "LOW", 0.40f, -0.30f, () => ApplyPreset(0, true));
@@ -675,6 +695,7 @@ public class ChickenwarTouchControls : MonoBehaviour
         RowButton(panel.transform, font, "HIGH", 0.84f, -0.30f, () => ApplyPreset(2, true));
 
         Row(panel.transform, font, "INTERFACE", 0.66f);
+        RowButton(panel.transform, font, "MOVE Y", 0.84f, -0.30f, FlipMoveY);
         RowButton(panel.transform, font, "STICK -", 0.40f, -0.62f, () => ChangeStick(-0.1f));
         RowButton(panel.transform, font, "STICK +", 0.62f, -0.62f, () => ChangeStick(0.1f));
         RowButton(panel.transform, font, "HIDE", 0.84f, -0.62f, ToggleHidden);
@@ -735,11 +756,80 @@ public class ChickenwarTouchControls : MonoBehaviour
         PlayerPrefs.Save();
     }
 
-    private void ToggleInvert()
+    private static int LoadSign(string key, int fallback)
     {
-        _invertY = !_invertY;
-        PlayerPrefs.SetInt(PrefInvert, _invertY ? 1 : 0);
+        return PlayerPrefs.GetInt(key, fallback) < 0 ? -1 : 1;
+    }
+
+    private static int Flip(ref int sign)
+    {
+        sign = -sign;
+        return sign;
+    }
+
+    private void FlipLookX()
+    {
+        PlayerPrefs.SetInt(PrefSignLookX, Flip(ref _signLookX));
         PlayerPrefs.Save();
+    }
+
+    private void FlipLookY()
+    {
+        PlayerPrefs.SetInt(PrefSignLookY, Flip(ref _signLookY));
+        PlayerPrefs.Save();
+    }
+
+    private void FlipMoveX()
+    {
+        PlayerPrefs.SetInt(PrefSignMoveX, Flip(ref _signMoveX));
+        PlayerPrefs.Save();
+    }
+
+    private void FlipMoveY()
+    {
+        PlayerPrefs.SetInt(PrefSignMoveY, Flip(ref _signMoveY));
+        PlayerPrefs.Save();
+    }
+
+    private void ChangeRenderScale(float delta)
+    {
+        _renderScale = Mathf.Clamp(_renderScale + delta, 0.5f, 1f);
+        PlayerPrefs.SetFloat(PrefScale, _renderScale);
+        PlayerPrefs.Save();
+        ApplyRenderScale();
+    }
+
+    private void ApplyRenderScale()
+    {
+        // Cheapest performance lever there is: fewer pixels, same artwork. Guarded because it
+        // is a no-op when the pipeline does not support dynamic resolution, and a silent no-op
+        // is better than an exception in a build loop.
+        try
+        {
+            UnityEngine.ScalableBufferManager.ResizeBuffers(_renderScale, _renderScale);
+        }
+        catch (System.Exception)
+        {
+        }
+    }
+
+    private void ChangeMipLimit(int delta)
+    {
+        _mipLimit = Mathf.Clamp(_mipLimit + delta, 0, 3);
+        PlayerPrefs.SetInt(PrefMipLimit, _mipLimit);
+        PlayerPrefs.Save();
+        ApplyMipLimit();
+    }
+
+    private void ApplyMipLimit()
+    {
+        try
+        {
+            QualitySettings.globalTextureMipmapLimit = _mipLimit;
+        }
+        catch (System.Exception)
+        {
+        }
     }
 
     private void ChangeStick(float delta)
@@ -760,26 +850,25 @@ public class ChickenwarTouchControls : MonoBehaviour
     private void BuildLayout()
     {
         _hits.Clear();
-
-        if (!_layoutReady)
-        {
-            _layoutReady = true;
-        }
+        _layoutReady = true;
 
         float unit = Mathf.Min(Screen.width, Screen.height);
         float scale = Mathf.Clamp(_stickScale, 0.7f, 1.5f);
-        float stickRadius = unit * 0.105f * scale;
-        _stickCentre = new Vector2(unit * 0.19f, Screen.height - unit * 0.27f);
+        float stickRadius = unit * 0.100f * scale;
+        Rect safe = Screen.safeArea;
 
-        // The fallback panel owns every touch while it is open.
+        // Bottom-left thumb, kept inside the safe area so a gesture bar cannot eat it.
+        _stickCentre = new Vector2(
+            Mathf.Max(safe.xMin + stickRadius * 1.30f, unit * 0.175f),
+            Mathf.Max(safe.yMin + stickRadius * 1.30f, unit * 0.255f));
+
         if (_panelOpen)
         {
             LayoutPanel();
             return;
         }
 
-        // No chrome while the game is showing a screen of its own: that was the bug that
-        // parked FIRE on top of DEPLOY.
+        // No chrome over the game's own screens: that bug put FIRE on top of DEPLOY.
         if (_menuActive || _hidden)
         {
             return;
@@ -787,59 +876,94 @@ public class ChickenwarTouchControls : MonoBehaviour
 
         AddHit("MOVE", Circle(_stickCentre.x, _stickCentre.y, stickRadius * 1.25f));
 
-        float right = Screen.width - unit * 0.10f;
-        float lowRow = Screen.height - unit * 0.10f;
-        float highRow = Screen.height - unit * 0.28f;
+        // Bottom-right thumb pivot, then two arcs around it - the shape a thumb actually
+        // sweeps. A row of grey boxes is not that shape, which is why it read as clutter.
+        float inset = Screen.width - safe.xMax;
+        float pivotX = Screen.width - inset - unit * 0.175f;
+        float pivotY = safe.yMin + unit * 0.165f;
+        float big = unit * 0.058f * scale;
+        float small = unit * 0.041f * scale;
 
-        float big = unit * 0.062f * scale;
-        float small = unit * 0.044f * scale;
+        AddHit("FIRE", Circle(pivotX, pivotY, big));
 
-        AddHit("FIRE", Circle(right - big * 0.4f, lowRow - big * 0.3f, big));
-        AddHit("AIM", Circle(right - big * 2.3f, lowRow - big * 0.2f, small));
-        AddHit("RELOAD", Circle(right - big * 0.35f, highRow - big * 0.7f, small));
-        AddHit("JUMP", Circle(right - big * 2.1f, highRow - big * 0.4f, small));
-        AddHit("SPRINT", Circle(right - big * 3.6f, highRow - big * 0.4f, small));
-        AddHit("CROUCH", Circle(right - big * 3.6f, lowRow - big * 0.35f, small));
-        AddHit("USE", Circle(right - big * 5.0f, highRow - big * 0.9f, small * 0.86f));
-        AddHit("LIGHT", Circle(unit * 0.10f, Screen.height - unit * 0.52f, small * 0.8f));
+        Vector2 aim = Polar(pivotX, pivotY, unit * 0.150f, 152f);
+        Vector2 jump = Polar(pivotX, pivotY, unit * 0.150f, 104f);
+        Vector2 reload = Polar(pivotX, pivotY, unit * 0.165f, 58f);
+        Vector2 sprint = Polar(pivotX, pivotY, unit * 0.262f, 150f);
+        Vector2 crouch = Polar(pivotX, pivotY, unit * 0.268f, 196f);
+        Vector2 use = Polar(pivotX, pivotY, unit * 0.276f, 100f);
+
+        AddHit("AIM", Circle(aim.x, aim.y, small));
+        AddHit("JUMP", Circle(jump.x, jump.y, small));
+        AddHit("RELOAD", Circle(reload.x, reload.y, small));
+        AddHit("SPRINT", Circle(sprint.x, sprint.y, small * 0.92f));
+        AddHit("CROUCH", Circle(crouch.x, crouch.y, small * 0.92f));
+        AddHit("USE", Circle(use.x, use.y, small * 0.82f));
+        AddHit("LIGHT", Circle(_stickCentre.x + stickRadius * 1.95f,
+            _stickCentre.y + stickRadius * 1.15f, small * 0.82f));
+    }
+
+    private static Vector2 Polar(float centreX, float centreY, float radius, float degrees)
+    {
+        float radians = degrees * Mathf.Deg2Rad;
+        return new Vector2(centreX + Mathf.Cos(radians) * radius, centreY + Mathf.Sin(radians) * radius);
     }
 
     private Rect PanelRect()
     {
         float unit = Mathf.Min(Screen.width, Screen.height);
-        float width = Mathf.Min(Screen.width * 0.72f, unit * 1.05f);
-        float height = unit * 0.80f;
+        float width = Mathf.Min(Screen.width * 0.70f, unit * 1.00f);
+        float height = Mathf.Min(Screen.height * 0.86f, unit * 0.92f);
         return new Rect((Screen.width - width) * 0.5f, (Screen.height - height) * 0.5f, width, height);
     }
 
+    private const int PanelRows = 10;
+    private const float PanelRowHeight = 0.090f;
+
     private void PanelButton(Rect panel, int row, int column, string label, float widthFactor)
     {
-        float pad = panel.width * 0.045f;
-        float rowHeight = panel.height * 0.095f;
-        float buttonHeight = rowHeight * 0.62f;
+        float pad = panel.width * 0.030f;
+        float rowHeight = panel.height * PanelRowHeight;
+        float buttonHeight = rowHeight * 0.68f;
         float buttonWidth = panel.width * widthFactor;
         float x = panel.xMax - pad - buttonWidth * (3 - column);
-        float y = panel.y + panel.height * 0.085f + rowHeight * row + (rowHeight - buttonHeight) * 0.5f;
+        float y = RowTop(panel, row) + (rowHeight - buttonHeight) * 0.5f;
         AddHit(label, new Rect(x, y, buttonWidth, buttonHeight));
+    }
+
+    // Row 0 is the top row. One definition used by both the hit boxes and the drawing, so a
+    // label can never end up beside the wrong button.
+    private static float RowTop(Rect panel, int row)
+    {
+        float rowHeight = panel.height * PanelRowHeight;
+        return panel.yMax - panel.height * 0.075f - rowHeight * (row + 1);
     }
 
     private void LayoutPanel()
     {
         Rect panel = PanelRect();
-        PanelButton(panel, 0, 1, "SENS+", 0.10f);
-        PanelButton(panel, 0, 2, "SENS-", 0.10f);
-        PanelButton(panel, 1, 1, "STICK+", 0.10f);
-        PanelButton(panel, 1, 2, "STICK-", 0.10f);
-        PanelButton(panel, 2, 1, "INVERT", 0.22f);
-        PanelButton(panel, 3, 1, "HIDE", 0.22f);
-        PanelButton(panel, 4, 1, "FPS", 0.22f);
-        PanelButton(panel, 5, 0, "QLOW", 0.12f);
-        PanelButton(panel, 5, 1, "QMED", 0.12f);
-        PanelButton(panel, 5, 2, "QHIGH", 0.12f);
 
-        float height = panel.height * 0.085f;
-        AddHit("CLOSE", new Rect(panel.xMax - panel.width * 0.30f, panel.yMax - height * 1.25f,
-            panel.width * 0.24f, height));
+        PanelButton(panel, 0, 2, "LKX", 0.09f);
+        PanelButton(panel, 1, 2, "LKY", 0.09f);
+        PanelButton(panel, 2, 2, "MVX", 0.09f);
+        PanelButton(panel, 3, 2, "MVY", 0.09f);
+        PanelButton(panel, 4, 1, "SENS-", 0.09f);
+        PanelButton(panel, 4, 2, "SENS+", 0.09f);
+        PanelButton(panel, 5, 1, "STICK-", 0.09f);
+        PanelButton(panel, 5, 2, "STICK+", 0.09f);
+        PanelButton(panel, 6, 1, "SCALE-", 0.09f);
+        PanelButton(panel, 6, 2, "SCALE+", 0.09f);
+        PanelButton(panel, 7, 1, "MIP-", 0.09f);
+        PanelButton(panel, 7, 2, "MIP+", 0.09f);
+        PanelButton(panel, 8, 0, "QLOW", 0.09f);
+        PanelButton(panel, 8, 1, "QMED", 0.09f);
+        PanelButton(panel, 8, 2, "QHIGH", 0.09f);
+        PanelButton(panel, 9, 1, "HIDE", 0.14f);
+        PanelButton(panel, 9, 2, "FPS", 0.09f);
+
+        float height = panel.height * PanelRowHeight * 0.7f;
+        AddHit("CLOSE", new Rect(panel.xMax - panel.width * 0.20f, panel.yMax - panel.height * 0.068f,
+            panel.width * 0.17f, height));
     }
 
     private static Rect Circle(float centreX, float centreY, float radius)
@@ -1142,6 +1266,10 @@ public class ChickenwarTouchControls : MonoBehaviour
             return;
         }
 
+        // Same treatment as the camera: one place, one sign per axis, independent of it.
+        normalised.x *= _signMoveX;
+        normalised.y *= _signMoveY;
+
         if (normalised.y > 0.35f)
         {
             _held.Add(Key.W);
@@ -1194,16 +1322,10 @@ public class ChickenwarTouchControls : MonoBehaviour
             delta = delta.normalized * MaxLookStep;
         }
 
+        // One place, one sign per axis. Nothing else in this file may touch the look sign.
+        delta.x *= _signLookX;
+        delta.y *= _signLookY;
         delta *= _sens * 0.6f;
-        if (_invertX)
-        {
-            delta.x = -delta.x;
-        }
-
-        if (_invertY)
-        {
-            delta.y = -delta.y;
-        }
 
         _lookDelta += delta;
     }
@@ -1331,8 +1453,29 @@ public class ChickenwarTouchControls : MonoBehaviour
             case "STICK+":
                 ChangeStick(0.1f);
                 break;
-            case "INVERT":
-                ToggleInvert();
+            case "LKX":
+                FlipLookX();
+                break;
+            case "LKY":
+                FlipLookY();
+                break;
+            case "MVX":
+                FlipMoveX();
+                break;
+            case "MVY":
+                FlipMoveY();
+                break;
+            case "SCALE-":
+                ChangeRenderScale(-0.05f);
+                break;
+            case "SCALE+":
+                ChangeRenderScale(0.05f);
+                break;
+            case "MIP-":
+                ChangeMipLimit(-1);
+                break;
+            case "MIP+":
+                ChangeMipLimit(1);
                 break;
             case "HIDE":
                 ToggleHidden();
@@ -1501,93 +1644,171 @@ public class ChickenwarTouchControls : MonoBehaviour
         GUI.color = Color.white;
     }
 
+    private static Texture2D _discTexture;
+    private static Texture2D _ringTexture;
+
+    // Generated once, not shipped: a white disc and a white annulus, both anti-aliased by the
+    // alpha ramp. Drawing these tinted replaces the flat grey rectangles with round, soft-edged
+    // controls without adding a single byte to the APK.
+    private static Texture2D SoftDisc()
+    {
+        if (_discTexture == null)
+        {
+            _discTexture = BuildCircle(false);
+        }
+
+        return _discTexture;
+    }
+
+    private static Texture2D SoftRing()
+    {
+        if (_ringTexture == null)
+        {
+            _ringTexture = BuildCircle(true);
+        }
+
+        return _ringTexture;
+    }
+
+    private static Texture2D BuildCircle(bool ring)
+    {
+        const int size = 64;
+        Texture2D texture = new Texture2D(size, size, TextureFormat.RGBA32, false);
+        texture.wrapMode = TextureWrapMode.Clamp;
+        texture.filterMode = FilterMode.Bilinear;
+        Color32[] pixels = new Color32[size * size];
+        float centre = (size - 1) * 0.5f;
+        for (int y = 0; y < size; y++)
+        {
+            for (int x = 0; x < size; x++)
+            {
+                float dx = x - centre;
+                float dy = y - centre;
+                float distance = Mathf.Sqrt(dx * dx + dy * dy) / centre;
+                float alpha = Mathf.Clamp01((1f - distance) * centre * 0.75f);
+                if (ring)
+                {
+                    alpha *= Mathf.Clamp01((distance - 0.84f) * centre * 0.75f);
+                }
+
+                pixels[y * size + x] = new Color32(255, 255, 255, (byte)Mathf.RoundToInt(alpha * 255f));
+            }
+        }
+
+        texture.SetPixels32(pixels);
+        texture.Apply(false, false);
+        return texture;
+    }
+
     private static void Ring(float centreX, float centreY, float radius, float alpha)
     {
-        Rect area = Circle(centreX, centreY, radius);
         GUI.color = new Color(1f, 1f, 1f, alpha);
-        GUI.DrawTexture(area, Texture2D.whiteTexture);
+        GUI.DrawTexture(Circle(centreX, centreY, radius), SoftRing());
     }
 
     private void DrawButton(Hit hit, bool held, GUIStyle style)
     {
         Rect area = hit.Area;
+        float radius = area.width * 0.5f;
+        float centreX = area.x + radius;
+        float centreY = area.y + radius;
 
-        // dark fill, thin border: the game's own HUD aesthetic rather than grey blocks
-        GUI.color = held ? new Color(1f, 1f, 1f, 0.18f) : new Color(0f, 0f, 0f, 0.16f);
-        GUI.DrawTexture(area, Texture2D.whiteTexture);
+        GUI.color = new Color(1f, 1f, 1f, held ? 0.22f : 0.05f);
+        GUI.DrawTexture(Circle(centreX, centreY, radius), SoftDisc());
+        GUI.color = new Color(1f, 1f, 1f, held ? 0.95f : 0.22f);
+        GUI.DrawTexture(Circle(centreX, centreY, radius * 0.93f), SoftRing());
 
-        GUI.color = held ? new Color(1f, 1f, 1f, 0.6f) : new Color(1f, 1f, 1f, 0.18f);
-        GUI.DrawTexture(new Rect(area.x, area.y, area.width, 1f), Texture2D.whiteTexture);
-        GUI.DrawTexture(new Rect(area.x, area.yMax - 1f, area.width, 1f), Texture2D.whiteTexture);
-        GUI.DrawTexture(new Rect(area.x, area.y, 1f, area.height), Texture2D.whiteTexture);
-        GUI.DrawTexture(new Rect(area.xMax - 1f, area.y, 1f, area.height), Texture2D.whiteTexture);
-
-        style.fontSize = Mathf.Clamp(Mathf.RoundToInt(area.height * 0.26f), 8, 22);
-        style.normal.textColor = held ? Color.white : new Color(1f, 1f, 1f, 0.5f);
-        GUI.color = Color.white;
-        GUI.Label(area, ShortLabel(hit.Label), style);
+        string caption = ShortLabel(hit.Label);
+        if (!string.IsNullOrEmpty(caption))
+        {
+            // Text is clipped, never wrapped: a wrapped "RELOAD" is what produced the smudges.
+            style.wordWrap = false;
+            style.clipping = TextClipping.Clip;
+            style.fontSize = Mathf.Clamp(Mathf.RoundToInt(radius * 0.60f), 9, 26);
+            style.normal.textColor = held ? Color.white : new Color(1f, 1f, 1f, 0.40f);
+            GUI.color = Color.white;
+            GUI.Label(Circle(centreX, centreY, radius * 0.86f), caption, style);
+        }
     }
 
     private void DrawPanelBody(GUIStyle style)
     {
         Rect panel = PanelRect();
 
-        GUI.color = new Color(0.04f, 0.045f, 0.05f, 0.95f);
+        GUI.color = new Color(0.03f, 0.035f, 0.04f, 0.96f);
         GUI.DrawTexture(panel, Texture2D.whiteTexture);
-        GUI.color = new Color(1f, 1f, 1f, 0.40f);
-        GUI.DrawTexture(new Rect(panel.x, panel.y, panel.width, 2f), Texture2D.whiteTexture);
+        GUI.color = new Color(1f, 1f, 1f, 0.16f);
+        GUI.DrawTexture(new Rect(panel.x, panel.yMax - 2f, panel.width, 2f), Texture2D.whiteTexture);
 
-        float pad = panel.width * 0.045f;
-        float rowHeight = panel.height * 0.095f;
+        float pad = panel.width * 0.030f;
+        float rowHeight = panel.height * PanelRowHeight;
+
         style.alignment = TextAnchor.MiddleLeft;
-        style.fontSize = Mathf.Clamp(Mathf.RoundToInt(rowHeight * 0.42f), 9, 30);
-        style.normal.textColor = new Color(1f, 1f, 1f, 0.85f);
+        style.fontSize = Mathf.Clamp(Mathf.RoundToInt(rowHeight * 0.46f), 9, 30);
+        style.normal.textColor = new Color(1f, 1f, 1f, 0.72f);
         GUI.color = Color.white;
+        GUI.Label(new Rect(panel.x + pad, panel.yMax - panel.height * 0.070f, panel.width * 0.52f, rowHeight),
+            "MOBILE CONTROLS", style);
 
         string[] values =
         {
+            SignName(_signLookX), SignName(_signLookY), SignName(_signMoveX), SignName(_signMoveY),
             _sens.ToString("0.00"), _stickScale.ToString("0.00"),
-            _invertY ? "ON" : "OFF", _hidden ? "HIDDEN" : "SHOWN",
-            _showFps ? "ON" : "OFF", QualityName(),
+            _renderScale.ToString("0.00"), _mipLimit.ToString(), QualityName(),
+            _hidden ? "HIDDEN" : "SHOWN",
         };
 
+        style.normal.textColor = new Color(1f, 1f, 1f, 0.52f);
         for (int row = 0; row < PanelCaptions.Length; row++)
         {
-            float y = panel.y + panel.height * 0.085f + rowHeight * row;
-            GUI.Label(new Rect(panel.x + pad, y, panel.width * 0.4f, rowHeight), PanelCaptions[row], style);
-            GUI.Label(new Rect(panel.x + pad + panel.width * 0.40f, y, panel.width * 0.2f, rowHeight),
+            float y = RowTop(panel, row);
+            GUI.Label(new Rect(panel.x + pad, y, panel.width * 0.34f, rowHeight), PanelCaptions[row], style);
+            GUI.Label(new Rect(panel.x + pad + panel.width * 0.34f, y, panel.width * 0.22f, rowHeight),
                 values[row], style);
         }
 
         style.alignment = TextAnchor.MiddleCenter;
-        style.fontSize = Mathf.Clamp(Mathf.RoundToInt(rowHeight * 0.38f), 9, 26);
+        style.fontSize = Mathf.Clamp(Mathf.RoundToInt(rowHeight * 0.40f), 9, 26);
         for (int index = 0; index < _hits.Count; index++)
         {
             Hit hit = _hits[index];
-            GUI.color = new Color(1f, 1f, 1f, 0.10f);
+            GUI.color = new Color(1f, 1f, 1f, 0.09f);
             GUI.DrawTexture(hit.Area, Texture2D.whiteTexture);
-            GUI.color = new Color(1f, 1f, 1f, 0.30f);
+            GUI.color = new Color(1f, 1f, 1f, 0.28f);
             GUI.DrawTexture(new Rect(hit.Area.x, hit.Area.y, hit.Area.width, 1f), Texture2D.whiteTexture);
             GUI.color = Color.white;
-            style.normal.textColor = new Color(1f, 1f, 1f, 0.88f);
+            style.normal.textColor = new Color(1f, 1f, 1f, 0.90f);
+            style.wordWrap = false;
+            style.clipping = TextClipping.Clip;
             GUI.Label(hit.Area, PanelLabel(hit.Label), style);
         }
+    }
+
+    private static string SignName(int sign)
+    {
+        return sign < 0 ? "FLIPPED" : "NORMAL";
     }
 
     private static string PanelLabel(string label)
     {
         switch (label)
         {
+            case "LKX":
+            case "LKY":
+            case "MVX":
+            case "MVY":
+                return "FLIP";
             case "SENS-":
             case "STICK-":
+            case "SCALE-":
+            case "MIP-":
                 return "-";
             case "SENS+":
             case "STICK+":
+            case "SCALE+":
+            case "MIP+":
                 return "+";
-            case "INVERT":
-                return "TOGGLE";
             case "HIDE":
-                return "TOGGLE";
             case "FPS":
                 return "TOGGLE";
             case "QLOW":
@@ -1597,10 +1818,28 @@ public class ChickenwarTouchControls : MonoBehaviour
             case "QHIGH":
                 return "HIGH";
             case "CLOSE":
-                return "CLOSE";
+                return "X";
             default:
                 return label;
         }
+    }
+
+    // Read by the diagnostics class, so a Drive log says which signs and which settings were
+    // live when the numbers were taken. Without that, two runs cannot be compared.
+    internal static string StateLine()
+    {
+        if (_instance == null)
+        {
+            return "preset=- scale=- mips=- signs=-";
+        }
+
+        return "preset=" + _instance._preset
+            + " scale=" + _instance._renderScale.ToString("0.00")
+            + " mips=" + _instance._mipLimit
+            + " lookX=" + _instance._signLookX + " lookY=" + _instance._signLookY
+            + " moveX=" + _instance._signMoveX + " moveY=" + _instance._signMoveY
+            + " sens=" + _instance._sens.ToString("0.00")
+            + " controls=" + (_instance._hidden ? "hidden" : "shown");
     }
 
     private string QualityName()
@@ -1681,6 +1920,18 @@ public class ChickenwarDiagnostics : MonoBehaviour
     private string _scene = string.Empty;
     private float _flushAt;
     private float _probeAt;
+    private float _perfAt;
+
+    // Frame budget, in the game's own numbers. ProfilerRecorder is the only runtime source for
+    // draw calls; every recorder is created inside its own try/catch because a marker that does
+    // not exist in a stripped player must degrade to -1, not take the build down.
+    private UnityEngine.Profiling.ProfilerRecorder _batches;
+    private UnityEngine.Profiling.ProfilerRecorder _setPass;
+    private UnityEngine.Profiling.ProfilerRecorder _triangles;
+    private UnityEngine.Profiling.ProfilerRecorder _textureMemory;
+    private UnityEngine.Profiling.ProfilerRecorder _gcAlloc;
+    private bool _perfStarted;
+    private bool _perfUnavailable;
     private float _tripleTapAt = -1f;
     private bool _visible;
     private bool _dormant;
@@ -1837,6 +2088,12 @@ public class ChickenwarDiagnostics : MonoBehaviour
                 Append("DIAG: scene -> " + scene);
             }
 
+            if (Time.unscaledTime > _perfAt)
+            {
+                _perfAt = Time.unscaledTime + 2f;
+                SamplePerf();
+            }
+
             DetectThreeFingers();
 
             if (Time.unscaledTime > _flushAt)
@@ -1856,6 +2113,67 @@ public class ChickenwarDiagnostics : MonoBehaviour
             _dormant = true;
             Debug.LogError("CHICKENWAR diagnostics disabled: " + exception);
         }
+    }
+
+    private void StartPerf()
+    {
+        if (_perfStarted || _perfUnavailable)
+        {
+            return;
+        }
+
+        _perfStarted = true;
+        try
+        {
+            _batches = UnityEngine.Profiling.ProfilerRecorder.StartNew(
+                UnityEngine.Profiling.ProfilerCategory.Render, "Batches");
+            _setPass = UnityEngine.Profiling.ProfilerRecorder.StartNew(
+                UnityEngine.Profiling.ProfilerCategory.Render, "SetPass Calls");
+            _triangles = UnityEngine.Profiling.ProfilerRecorder.StartNew(
+                UnityEngine.Profiling.ProfilerCategory.Render, "Triangles");
+            _textureMemory = UnityEngine.Profiling.ProfilerRecorder.StartNew(
+                UnityEngine.Profiling.ProfilerCategory.Memory, "Texture Memory");
+            _gcAlloc = UnityEngine.Profiling.ProfilerRecorder.StartNew(
+                UnityEngine.Profiling.ProfilerCategory.Memory, "GC Allocated In Frame");
+        }
+        catch (System.Exception exception)
+        {
+            _perfUnavailable = true;
+            Append("perf: recorders unavailable - " + exception.Message);
+        }
+    }
+
+    private static long Read(UnityEngine.Profiling.ProfilerRecorder recorder)
+    {
+        return recorder.Valid ? recorder.LastValue : -1L;
+    }
+
+    private void SamplePerf()
+    {
+        StartPerf();
+
+        long mono = -1L;
+        long total = -1L;
+        try
+        {
+            mono = UnityEngine.Profiling.Profiler.GetMonoUsedSizeLong();
+            total = UnityEngine.Profiling.Profiler.GetTotalAllocatedMemoryLong();
+        }
+        catch (System.Exception)
+        {
+        }
+
+        long textureBytes = Read(_textureMemory);
+        Append("perf: scene=" + _scene
+            + " fps=" + _fps
+            + " batches=" + Read(_batches)
+            + " setpass=" + Read(_setPass)
+            + " tris=" + Read(_triangles)
+            + " texMB=" + (textureBytes < 0 ? -1 : textureBytes / 1048576L)
+            + " gcKB=" + (Read(_gcAlloc) / 1024L)
+            + " monoMB=" + (mono < 0 ? -1 : mono / 1048576L)
+            + " totalMB=" + (total < 0 ? -1 : total / 1048576L)
+            + " " + ChickenwarTouchControls.StateLine());
     }
 
     private void DetectThreeFingers()

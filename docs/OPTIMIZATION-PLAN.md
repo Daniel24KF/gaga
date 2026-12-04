@@ -184,21 +184,25 @@ Acceptance targets (to be confirmed with the user):
 
 ---
 
-## Build schedule
+## One build, not four
 
-| Build | Contents | Deploy risk |
-|-------|----------|-------------|
-| `mobile-v27` | Phase 0 (four signs + calibration + input log) + Phase 1 (profilers) | none — C# only |
-| `mobile-v28` | Phase 2 runtime levers + presets; Phase 3 layout pass 1 | none — setting values |
-| `mobile-v29` | Phase 3 polish; Phase 4 pilot (one folder) | **medium** — first asset change, deploy verified first |
-| `mobile-v30` | Phase 4 widening | medium |
-| later | Phase 4 completion, then measure again | medium |
+The first draft of this plan staged four builds. That was wrong, and the reason is
+worth writing down: staging exists to protect *attribution*, and attribution is already
+available inside a single APK, because every runtime lever is switchable from the panel
+and every `perf:` line records the settings that were live. The one thing that cannot be
+attributed from inside a build is an asset change — because it can break deployment at
+build time, before the phone sees anything.
 
-`mobile-v27` deliberately does not attempt any performance fix. Its job is to make the
-device report facts: correct controls, and a `perf:` line per second. Guessing what is
-slow has the same failure mode as guessing which way is right.
+So the split is not four builds, it is **two kinds of change**:
 
----
+| Build | Contents | Why |
+|-------|----------|-----|
+| `mobile-v27` | everything runtime: four signs, calibration switches, profilers, render scale, mip limit, presets, the new layout | C# and setting values only. Cannot break deployment. A/B is done in the panel, not in a rebuild. |
+| `mobile-v28+` | assets: compress-only texture pass, one folder at a time | The only change that has ever broken deployment, so it gets a build of its own, verified for deployment first. |
+
+Each of the four staged builds would have cost seventy-five minutes of build plus an
+install and a test round from the user, to answer questions the panel can answer in ten
+seconds. The only reason to split is a change that cannot be undone from the running app.
 
 ## Do not do
 
