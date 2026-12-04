@@ -58,7 +58,7 @@ env:
   TEXTURE_PASS: "false"
   PNG_PASS: "false"
   TEXTURE_META_PASS: "true"
-  PIPELINE_REV: "mobile-v33"
+  PIPELINE_REV: "mobile-v34"
 
 jobs:
   apk:
@@ -870,6 +870,37 @@ jobs:
           fi
           grep -m1 '^audio_meta_pass:' /tmp/diag/audio_meta_pass.log | cut -c1-300 \
             | sed 's/^/::notice title=Audio pass::/' || true
+          set -e
+
+      - name: Scene dependency audit and navigation fill
+        if: env.DRY_RUN != 'true'
+        env:
+          NAVMESH_FILL: "true"
+        run: |
+          set +e
+          # One map loads, three hang before the deploy screen. The project has nine
+          # NavMeshData objects for five scenes that mention navigation, so the guess is that
+          # a scene whose navmesh reference resolves to nothing never finishes building routes.
+          # This prints, per scene, exactly how many references resolve to nothing and of what
+          # kind - so the next decision is made on evidence instead of a guess.
+          python3 tools/android/scene_refs_audit.py "$PROJECT_PATH/Assets" --top 8 \
+            2>&1 | tee /tmp/diag/scene_refs.log | tail -n 10
+          grep -m1 '^scene_refs:' /tmp/diag/scene_refs.log | cut -c1-320 \
+            | sed 's/^/::notice title=Scene refs::/' || true
+          for line in $(grep -o '^scene_refs: [A-Za-z0-9_.-]*' /tmp/diag/scene_refs.log | head -6 | cut -d' ' -f2); do
+            grep -m1 "^scene_refs: $line " /tmp/diag/scene_refs.log | cut -c1-300 \
+              | sed 's/^/::notice title=Scene::/' || true
+          done
+
+          # Fill the missing navigation GUIDs with a copy of the one that survived, so those
+          # scenes have something to build routes from. The graph will not match their geometry;
+          # the point is to get past the loading screen. NAVMESH_FILL=false reverts it.
+          if [ "$NAVMESH_FILL" = "true" ]; then
+            python3 tools/android/navmesh_fill.py "$PROJECT_PATH/Assets" 2>&1 \
+              | tee /tmp/diag/navmesh_fill.log | tail -n 3
+            grep -m1 '^navmesh_fill:' /tmp/diag/navmesh_fill.log | cut -c1-320 \
+              | sed 's/^/::notice title=Navmesh fill::/' || true
+          fi
           set -e
 
       - name: Shrink the PNG payload (M4, 96 % of the APK lives in assets/)
