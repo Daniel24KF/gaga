@@ -61,6 +61,7 @@
 using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.EventSystems;
+using UnityEngine.SceneManagement;
 using UnityEngine.InputSystem;
 using UnityEngine.InputSystem.LowLevel;
 using UnityEngine.UI;
@@ -72,6 +73,7 @@ public class ChickenwarTouchControls : MonoBehaviour
     private const float MaxLookStep = 160f;        // px per frame, kills swipe jumps
     private const string PrefSens = "cw_look_sens";
     private const string PrefInvert = "cw_invert_y";
+    private const string PrefInvertX = "cw_invert_x";
     private const string PrefStick = "cw_stick_scale";
     private const string PrefPreset = "cw_quality";
     private const string PrefHidden = "cw_hidden";
@@ -123,6 +125,7 @@ public class ChickenwarTouchControls : MonoBehaviour
     private float _sens = 1f;
     private float _stickScale = 1f;
     private bool _invertY;
+    private bool _invertX;
     private bool _hidden;
     private bool _panelOpen;
     private bool _showFps;
@@ -135,6 +138,8 @@ public class ChickenwarTouchControls : MonoBehaviour
     private float _fpsAccumulator;
     private int _fpsFrames;
     private int _fps;
+    private int _fpsBelow;
+    private int _perfSteps;
 
     // menu gate
     private bool _menuActive;
@@ -177,7 +182,11 @@ public class ChickenwarTouchControls : MonoBehaviour
     {
         _instance = this;
         _sens = PlayerPrefs.GetFloat(PrefSens, 1f);
-        _invertY = PlayerPrefs.GetInt(PrefInvert, 0) == 1;
+        // Device report: swiping rotates the view the wrong way. The game adds Mouse.delta to
+        // its own yaw/pitch, so the sign that feels natural is the opposite of a raw drag -
+        // default to flipped on both axes and let the panel turn it off.
+        _invertY = PlayerPrefs.GetInt(PrefInvert, 1) == 1;
+        _invertX = PlayerPrefs.GetInt(PrefInvertX, 1) == 1;
         _stickScale = PlayerPrefs.GetFloat(PrefStick, 1f);
         _preset = PlayerPrefs.GetInt(PrefPreset, 1);
         _hidden = PlayerPrefs.GetInt(PrefHidden, 0) == 1;
@@ -316,7 +325,34 @@ public class ChickenwarTouchControls : MonoBehaviour
             _fps = Mathf.RoundToInt(_fpsFrames / _fpsAccumulator);
             _fpsAccumulator = 0f;
             _fpsFrames = 0;
+            WatchPerformance();
         }
+    }
+
+    // The device reported lag with the medium preset. Rather than guess a different preset,
+    // step the two settings that cost the most on a phone only when the frame rate is
+    // genuinely short, and never more than twice per session.
+    private void WatchPerformance()
+    {
+        if (_perfSteps >= 2 || _fps >= 48)
+        {
+            _fpsBelow = 0;
+            return;
+        }
+
+        _fpsBelow++;
+        if (_fpsBelow < 6)
+        {
+            return;
+        }
+
+        _fpsBelow = 0;
+        _perfSteps++;
+        QualitySettings.shadowDistance = Mathf.Max(18f, QualitySettings.shadowDistance * 0.7f);
+        QualitySettings.lodBias = Mathf.Max(0.45f, QualitySettings.lodBias * 0.85f);
+        QualitySettings.pixelLightCount = 1;
+        Debug.Log($"CHICKENWAR: eased quality (fps={_fps}, step={_perfSteps}, "
+                  + $"shadow={QualitySettings.shadowDistance:0}, lod={QualitySettings.lodBias:0.00})");
     }
 
     // ------------------------------------------------------------------- game ui awareness
@@ -329,16 +365,27 @@ public class ChickenwarTouchControls : MonoBehaviour
             return;
         }
 
-        _menuScanAt = Time.unscaledTime + 0.35f;
+        _menuScanAt = Time.unscaledTime + 0.9f;
         _menuActive = false;
         _menuButtons = 0;
         _menuLabels = 0;
+
+        // The project ships exactly five scenes and one of them is the menu. Whatever draws
+        // the interface - and three searches say it is not UGUI - the scene name cannot lie:
+        // MainMenu.unity holds the main menu, the loadout and the deployment screen, and the
+        // four map scenes hold gameplay. This is the gate that will actually hold.
+        string scene = SceneManager.GetActiveScene().name;
+        if (!string.IsNullOrEmpty(scene) && scene.IndexOf("MainMenu", System.StringComparison.OrdinalIgnoreCase) >= 0)
+        {
+            _menuActive = true;
+            return;
+        }
 
         // UAV/UGUI Button is not what this game uses: three separate searches of its code
         // found no Button.interactable anywhere, and the run 47235593386 trace confirmed
         // label_hits=0 and interactable_sites=0. Whatever draws this UI, the *words* are the
         // reliable signal, so detection reads every visible Text and TMP label instead.
-        Text[] texts = Resources.FindObjectsOfTypeAll<Text>();
+        Text[] texts = Object.FindObjectsOfType<Text>();
         for (int index = 0; index < texts.Length; index++)
         {
             Text label = texts[index];
@@ -421,11 +468,35 @@ public class ChickenwarTouchControls : MonoBehaviour
         HookSettings();
     }
 
+    private static System.Type _tmpType;
+    private static bool _tmpChecked;
+
+    private static System.Type TmpType()
+    {
+        if (_tmpChecked)
+        {
+            return _tmpType;
+        }
+
+        _tmpChecked = true;
+        _tmpType = System.Type.GetType("TMPro.TextMeshProUGUI, Unity.TextMeshPro")
+                   ?? System.Type.GetType("TMPro.TMP_Text, Unity.TextMeshPro");
+        return _tmpType;
+    }
+
     private void ScanTmpLabels()
     {
         // TMP is reached by reflection for the same reason as before: no compile-time
         // dependency on an assembly the project may not ship.
-        Object[] all = Resources.FindObjectsOfTypeAll(typeof(MonoBehaviour));
+        // A single typed query instead of walking every MonoBehaviour in a 20k-asset project
+        // every scan: that walk was almost certainly the stutter the device reported.
+        System.Type tmp = TmpType();
+        if (tmp == null)
+        {
+            return;
+        }
+
+        Object[] all = Object.FindObjectsOfType(tmp);
         for (int index = 0; index < all.Length; index++)
         {
             MonoBehaviour behaviour = all[index] as MonoBehaviour;
@@ -435,11 +506,6 @@ public class ChickenwarTouchControls : MonoBehaviour
             }
 
             System.Type type = behaviour.GetType();
-            if (type.Name != "TextMeshProUGUI" && type.Name != "TMP_Text" && type.Name != "TextMeshPro")
-            {
-                continue;
-            }
-
             System.Reflection.PropertyInfo textProperty = type.GetProperty("text");
             if (textProperty == null || !(textProperty.GetValue(behaviour, null) is string value)
                 || string.IsNullOrEmpty(value))
@@ -725,8 +791,8 @@ public class ChickenwarTouchControls : MonoBehaviour
         float lowRow = Screen.height - unit * 0.10f;
         float highRow = Screen.height - unit * 0.28f;
 
-        float big = unit * 0.072f * scale;
-        float small = unit * 0.052f * scale;
+        float big = unit * 0.062f * scale;
+        float small = unit * 0.044f * scale;
 
         AddHit("FIRE", Circle(right - big * 0.4f, lowRow - big * 0.3f, big));
         AddHit("AIM", Circle(right - big * 2.3f, lowRow - big * 0.2f, small));
@@ -1002,6 +1068,7 @@ public class ChickenwarTouchControls : MonoBehaviour
         ApplyButtons();
         PumpSettingsInjection();
         DetectCornerHold();
+        DetectControlsToggle();
     }
 
     private Role AssignRole(int id, Vector2 gui, Vector2 screen, float stickRadius)
@@ -1127,11 +1194,18 @@ public class ChickenwarTouchControls : MonoBehaviour
             delta = delta.normalized * MaxLookStep;
         }
 
-        _lookDelta += delta * _sens * 0.6f;
+        delta *= _sens * 0.6f;
+        if (_invertX)
+        {
+            delta.x = -delta.x;
+        }
+
         if (_invertY)
         {
-            _lookDelta.y = -_lookDelta.y;
+            delta.y = -delta.y;
         }
+
+        _lookDelta += delta;
     }
 
     private void ApplyButtons()
@@ -1171,6 +1245,41 @@ public class ChickenwarTouchControls : MonoBehaviour
                     _held.Add(Key.F);
                     break;
             }
+        }
+    }
+
+    private float _fourFingerAt = -1f;
+
+    private void DetectControlsToggle()
+    {
+        if (_touchscreen == null)
+        {
+            return;
+        }
+
+        int pressed = 0;
+        for (int index = 0; index < _touchscreen.touches.Count; index++)
+        {
+            if (_touchscreen.touches[index].press.isPressed)
+            {
+                pressed++;
+            }
+        }
+
+        if (pressed < 4)
+        {
+            _fourFingerAt = -1f;
+            return;
+        }
+
+        if (_fourFingerAt < 0f)
+        {
+            _fourFingerAt = Time.unscaledTime;
+        }
+        else if (Time.unscaledTime - _fourFingerAt > 0.4f)
+        {
+            ToggleHidden();
+            _fourFingerAt = -1f;
         }
     }
 
@@ -1295,13 +1404,20 @@ public class ChickenwarTouchControls : MonoBehaviour
         QualitySettings.shadowDistance = 80f;
         QualitySettings.skinWeights = SkinWeights.FourBones;
         QualitySettings.antiAliasing = 0;
+        // Per-pixel light count and realtime probes are the two cheapest wins on a phone,
+        // and neither changes the art direction.
+        QualitySettings.pixelLightCount = 2;
+        QualitySettings.realtimeReflectionProbes = false;
+        QualitySettings.softParticles = false;
 
         if (_preset == 0)
         {
-            QualitySettings.shadowDistance = 35f;
+            QualitySettings.shadowDistance = 24f;
             QualitySettings.shadows = ShadowQuality.HardOnly;
-            QualitySettings.lodBias = 0.7f;
+            QualitySettings.lodBias = 0.6f;
             QualitySettings.antiAliasing = 0;
+            QualitySettings.pixelLightCount = 1;
+            QualitySettings.maximumLODLevel = 1;
             Application.targetFrameRate = 60;
         }
         else if (_preset == 1)
@@ -1351,9 +1467,9 @@ public class ChickenwarTouchControls : MonoBehaviour
         {
             // stick
             float stickRadius = Mathf.Min(Screen.width, Screen.height) * 0.105f * Mathf.Clamp(_stickScale, 0.7f, 1.5f);
-            Ring(_stickCentre.x, _stickCentre.y, stickRadius, 0.10f);
+            Ring(_stickCentre.x, _stickCentre.y, stickRadius, 0.06f);
             Vector2 knob = _moveTouch >= 0 ? _stickCurrent : _stickCentre;
-            Ring(knob.x, knob.y, stickRadius * 0.38f, 0.22f);
+            Ring(knob.x, knob.y, stickRadius * 0.34f, 0.13f);
 
             for (int index = 0; index < _hits.Count; index++)
             {
@@ -1397,17 +1513,17 @@ public class ChickenwarTouchControls : MonoBehaviour
         Rect area = hit.Area;
 
         // dark fill, thin border: the game's own HUD aesthetic rather than grey blocks
-        GUI.color = held ? new Color(1f, 1f, 1f, 0.26f) : new Color(0f, 0f, 0f, 0.26f);
+        GUI.color = held ? new Color(1f, 1f, 1f, 0.18f) : new Color(0f, 0f, 0f, 0.16f);
         GUI.DrawTexture(area, Texture2D.whiteTexture);
 
-        GUI.color = held ? new Color(1f, 1f, 1f, 0.85f) : new Color(1f, 1f, 1f, 0.28f);
+        GUI.color = held ? new Color(1f, 1f, 1f, 0.6f) : new Color(1f, 1f, 1f, 0.18f);
         GUI.DrawTexture(new Rect(area.x, area.y, area.width, 1f), Texture2D.whiteTexture);
         GUI.DrawTexture(new Rect(area.x, area.yMax - 1f, area.width, 1f), Texture2D.whiteTexture);
         GUI.DrawTexture(new Rect(area.x, area.y, 1f, area.height), Texture2D.whiteTexture);
         GUI.DrawTexture(new Rect(area.xMax - 1f, area.y, 1f, area.height), Texture2D.whiteTexture);
 
         style.fontSize = Mathf.Clamp(Mathf.RoundToInt(area.height * 0.26f), 8, 22);
-        style.normal.textColor = held ? Color.white : new Color(1f, 1f, 1f, 0.62f);
+        style.normal.textColor = held ? Color.white : new Color(1f, 1f, 1f, 0.5f);
         GUI.color = Color.white;
         GUI.Label(area, ShortLabel(hit.Label), style);
     }
@@ -1569,6 +1685,8 @@ public class ChickenwarDiagnostics : MonoBehaviour
     private bool _visible;
     private bool _dormant;
     private int _fps;
+    private int _fpsBelow;
+    private int _perfSteps;
     private int _frames;
     private float _fpsAt;
 
@@ -1779,6 +1897,28 @@ public class ChickenwarDiagnostics : MonoBehaviour
     {
         _probes.Clear();
         _probes.Add("scene=" + _scene + "  fps=" + _fps + "  exceptions=" + _exceptions);
+        // What this interface is actually made of. Three pipeline searches failed to find
+        // UGUI Buttons, UGUI Text or the stall label in the project, so the inventory is
+        // taken on the device, where the truth is.
+        try
+        {
+            int canvases = Object.FindObjectsOfType<Canvas>().Length;
+            int uguiText = Object.FindObjectsOfType<UnityEngine.UI.Text>().Length;
+            int graphics = Object.FindObjectsOfType<UnityEngine.UI.Graphic>().Length;
+            System.Type tmp = Type.GetType("TMPro.TextMeshProUGUI, Unity.TextMeshPro");
+            int tmpText = tmp != null ? Object.FindObjectsOfType(tmp).Length : -1;
+            int uiDocs = Type.GetType("UnityEngine.UIElements.UIDocument, UnityEngine.UIElementsModule") != null
+                ? Object.FindObjectsOfType(Type.GetType("UnityEngine.UIElements.UIDocument, UnityEngine.UIElementsModule")).Length
+                : -1;
+            int raycasters = Object.FindObjectsOfType<UnityEngine.EventSystems.BaseRaycaster>().Length;
+            _probes.Add($"ui: canvas={canvases} text={uguiText} graphic={graphics} tmp={tmpText} "
+                        + $"uidoc={uiDocs} raycaster={raycasters} cursor={Cursor.lockState}");
+        }
+        catch (System.Exception exception)
+        {
+            _probes.Add("ui inventory failed: " + exception.GetType().Name);
+        }
+
         _probes.Add("target=" + Application.targetFrameRate + "  shadows=" + QualitySettings.shadows
                     + "  lod=" + QualitySettings.lodBias.ToString("0.0")
                     + "  vsync=" + QualitySettings.vSyncCount);
