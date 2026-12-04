@@ -80,8 +80,10 @@ public class ChickenwarTouchControls : MonoBehaviour
     private const string PrefSignMoveY = "cw_sign_move_y";
     private const string PrefScale = "cw_render_scale";
     private const string PrefVersion = "cw_prefs_version";
-    private const int PrefsVersion = 3;
+    private const int PrefsVersion = 4;
     private const string PrefMipLimit = "cw_mip_limit";
+    private const string PrefResTarget = "cw_res_target";
+    private const string PrefShadows = "cw_shadows";
     private const string PrefStick = "cw_stick_scale";
     private const string PrefPreset = "cw_quality";
     private const string PrefHidden = "cw_hidden";
@@ -141,8 +143,13 @@ public class ChickenwarTouchControls : MonoBehaviour
     private int _signLookY = -1;
     private int _signMoveX = 1;
     private int _signMoveY = -1;
-    private float _renderScale = 1f;
+    private float _renderScale = 0.85f;
+    private float _scaleCeiling = 0.85f;
     private int _mipLimit;
+    private int _resTarget;
+    private bool _shadows = true;
+    private float _autoAt;
+    private int _autoStrikes;
     private bool _hidden;
     private bool _panelOpen;
     private bool _showFps;
@@ -177,8 +184,8 @@ public class ChickenwarTouchControls : MonoBehaviour
 
     private static readonly string[] PanelCaptions =
     {
-        "LOOK X", "LOOK Y", "MOVE X", "MOVE Y", "SENSITIVITY", "STICK SIZE",
-        "RENDER SCALE", "MIPMAP LIMIT", "QUALITY", "CONTROLS",
+        "LOOK X", "LOOK Y", "MOVE X", "MOVE Y", "RESOLUTION", "RENDER SCALE",
+        "MIPMAP LIMIT", "SHADOWS", "QUALITY", "SENSITIVITY", "CONTROLS",
     };
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
@@ -215,6 +222,8 @@ public class ChickenwarTouchControls : MonoBehaviour
             PlayerPrefs.SetInt(PrefSignMoveY, -1);
             PlayerPrefs.SetFloat(PrefScale, 0.85f);
             PlayerPrefs.SetInt(PrefMipLimit, 1);
+            PlayerPrefs.SetInt(PrefResTarget, 0);
+            PlayerPrefs.SetInt(PrefShadows, 1);
             PlayerPrefs.SetInt(PrefFps, 1);
             PlayerPrefs.Save();
         }
@@ -224,7 +233,10 @@ public class ChickenwarTouchControls : MonoBehaviour
         _signMoveX = LoadSign(PrefSignMoveX, 1);
         _signMoveY = LoadSign(PrefSignMoveY, -1);
         _renderScale = PlayerPrefs.GetFloat(PrefScale, 0.85f);
+        _scaleCeiling = _renderScale;
         _mipLimit = PlayerPrefs.GetInt(PrefMipLimit, 1);
+        _resTarget = PlayerPrefs.GetInt(PrefResTarget, 0);
+        _shadows = PlayerPrefs.GetInt(PrefShadows, 1) == 1;
         _stickScale = PlayerPrefs.GetFloat(PrefStick, 1f);
         _preset = PlayerPrefs.GetInt(PrefPreset, 1);
         _hidden = PlayerPrefs.GetInt(PrefHidden, 0) == 1;
@@ -235,6 +247,7 @@ public class ChickenwarTouchControls : MonoBehaviour
         Screen.sleepTimeout = SleepTimeout.NeverSleep;
         ApplyRenderScale();
         ApplyMipLimit();
+        QualitySettings.shadows = _shadows ? ShadowQuality.All : ShadowQuality.Disable;
         ForceLandscape();
         EnterImmersive();
 
@@ -315,6 +328,7 @@ public class ChickenwarTouchControls : MonoBehaviour
         try
         {
             Pump();
+            AutoScale();
         }
         catch (System.Exception exception)
         {
@@ -778,6 +792,11 @@ public class ChickenwarTouchControls : MonoBehaviour
         PlayerPrefs.Save();
     }
 
+    private static void Log(string message)
+    {
+        Debug.Log("CHICKENWAR " + message);
+    }
+
     private static int LoadSign(string key, int fallback)
     {
         return PlayerPrefs.GetInt(key, fallback) < 0 ? -1 : 1;
@@ -832,6 +851,78 @@ public class ChickenwarTouchControls : MonoBehaviour
         }
         catch (System.Exception)
         {
+        }
+    }
+
+    // 480p / 540p / 720p / native. The chosen height becomes a scale factor against the real
+    // screen height, so the same button means the same picture on any phone; 0 means native.
+    private void SetResolution(int height)
+    {
+        _resTarget = Mathf.Max(0, height);
+        float target = _resTarget <= 0
+            ? 1f
+            : Mathf.Clamp01(_resTarget / (float)Mathf.Max(1, Screen.height));
+
+        _scaleCeiling = target;
+        _renderScale = target;
+        PlayerPrefs.SetInt(PrefResTarget, _resTarget);
+        PlayerPrefs.SetFloat(PrefScale, _renderScale);
+        PlayerPrefs.Save();
+        ApplyRenderScale();
+        Log("controls: resolution -> " + ResolutionName());
+    }
+
+    private string ResolutionName()
+    {
+        return _resTarget <= 0 ? "NATIVE" : _resTarget + "p";
+    }
+
+    private void ToggleShadows()
+    {
+        _shadows = !_shadows;
+        PlayerPrefs.SetInt(PrefShadows, _shadows ? 1 : 0);
+        PlayerPrefs.Save();
+        QualitySettings.shadows = _shadows ? ShadowQuality.All : ShadowQuality.Disable;
+    }
+
+    // Target frame rate kept deliberately simple: when the frame rate sits below 46 for a few
+    // samples the picture gets cheaper, because a smooth low-resolution image reads better than
+    // a crisp slideshow. It never goes below half scale, or above the user's own choice.
+    private void AutoScale()
+    {
+        if (Time.unscaledTime < _autoAt)
+        {
+            return;
+        }
+
+        _autoAt = Time.unscaledTime + 3f;
+
+        if (_fps <= 0)
+        {
+            return;
+        }
+
+        if (_fps < 46)
+        {
+            _autoStrikes++;
+            if (_autoStrikes >= 2 && _renderScale > 0.45f)
+            {
+                _renderScale = Mathf.Max(0.45f, _renderScale - 0.10f);
+                ApplyRenderScale();
+                Log("perf: auto-scale down to " + _renderScale.ToString("0.00") + " at " + _fps + " fps");
+                _autoStrikes = 0;
+            }
+        }
+        else if (_fps > 57 && _renderScale < _scaleCeiling - 0.001f)
+        {
+            _autoStrikes = 0;
+            _renderScale = Mathf.Min(_scaleCeiling, _renderScale + 0.05f);
+            ApplyRenderScale();
+            Log("perf: auto-scale up to " + _renderScale.ToString("0.00") + " at " + _fps + " fps");
+        }
+        else
+        {
+            _autoStrikes = 0;
         }
     }
 
@@ -948,16 +1039,16 @@ public class ChickenwarTouchControls : MonoBehaviour
         return new Rect((Screen.width - width) * 0.5f, (Screen.height - height) * 0.5f, width, height);
     }
 
-    private const int PanelRows = 10;
-    private const float PanelRowHeight = 0.090f;
+    private const int PanelRows = 11;
+    private const float PanelRowHeight = 0.082f;
 
-    private void PanelButton(Rect panel, int row, int column, string label, float widthFactor)
+    private void PanelButton(Rect panel, int row, int column, int count, string label, float widthFactor)
     {
-        float pad = panel.width * 0.030f;
+        float pad = panel.width * 0.025f;
         float rowHeight = panel.height * PanelRowHeight;
-        float buttonHeight = rowHeight * 0.68f;
+        float buttonHeight = rowHeight * 0.70f;
         float buttonWidth = panel.width * widthFactor;
-        float x = panel.xMax - pad - buttonWidth * (3 - column);
+        float x = panel.xMax - pad - buttonWidth * (count - column);
         float y = RowTop(panel, row) + (rowHeight - buttonHeight) * 0.5f;
         AddHit(label, new Rect(x, y, buttonWidth, buttonHeight));
     }
@@ -974,27 +1065,34 @@ public class ChickenwarTouchControls : MonoBehaviour
     {
         Rect panel = PanelRect();
 
-        PanelButton(panel, 0, 2, "LKX", 0.09f);
-        PanelButton(panel, 1, 2, "LKY", 0.09f);
-        PanelButton(panel, 2, 2, "MVX", 0.09f);
-        PanelButton(panel, 3, 2, "MVY", 0.09f);
-        PanelButton(panel, 4, 1, "SENS-", 0.09f);
-        PanelButton(panel, 4, 2, "SENS+", 0.09f);
-        PanelButton(panel, 5, 1, "STICK-", 0.09f);
-        PanelButton(panel, 5, 2, "STICK+", 0.09f);
-        PanelButton(panel, 6, 1, "SCALE-", 0.09f);
-        PanelButton(panel, 6, 2, "SCALE+", 0.09f);
-        PanelButton(panel, 7, 1, "MIP-", 0.09f);
-        PanelButton(panel, 7, 2, "MIP+", 0.09f);
-        PanelButton(panel, 8, 0, "QLOW", 0.09f);
-        PanelButton(panel, 8, 1, "QMED", 0.09f);
-        PanelButton(panel, 8, 2, "QHIGH", 0.09f);
-        PanelButton(panel, 9, 1, "HIDE", 0.14f);
-        PanelButton(panel, 9, 2, "FPS", 0.09f);
+        PanelButton(panel, 0, 0, 1, "LKX", 0.085f);
+        PanelButton(panel, 1, 0, 1, "LKY", 0.085f);
+        PanelButton(panel, 2, 0, 1, "MVX", 0.085f);
+        PanelButton(panel, 3, 0, 1, "MVY", 0.085f);
+        // The four the device asked for, side by side, biggest sacrifice on the left.
+        PanelButton(panel, 4, 0, 4, "R480", 0.075f);
+        PanelButton(panel, 4, 1, 4, "R540", 0.075f);
+        PanelButton(panel, 4, 2, 4, "R720", 0.075f);
+        PanelButton(panel, 4, 3, 4, "RNAT", 0.075f);
+        PanelButton(panel, 5, 0, 2, "SCALE-", 0.085f);
+        PanelButton(panel, 5, 1, 2, "SCALE+", 0.085f);
+        PanelButton(panel, 6, 0, 2, "MIP-", 0.085f);
+        PanelButton(panel, 6, 1, 2, "MIP+", 0.085f);
+        PanelButton(panel, 7, 0, 2, "SHOFF", 0.085f);
+        PanelButton(panel, 7, 1, 2, "SHON", 0.085f);
+        PanelButton(panel, 8, 0, 3, "QLOW", 0.075f);
+        PanelButton(panel, 8, 1, 3, "QMED", 0.075f);
+        PanelButton(panel, 8, 2, 3, "QHIGH", 0.075f);
+        PanelButton(panel, 9, 0, 3, "SENS-", 0.075f);
+        PanelButton(panel, 9, 1, 3, "SENS+", 0.075f);
+        PanelButton(panel, 9, 2, 3, "STICK-", 0.075f);
+        PanelButton(panel, 10, 0, 3, "HIDE", 0.075f);
+        PanelButton(panel, 10, 1, 3, "FPS", 0.075f);
+        PanelButton(panel, 10, 2, 3, "STICK+", 0.075f);
 
         float height = panel.height * PanelRowHeight * 0.7f;
-        AddHit("CLOSE", new Rect(panel.xMax - panel.width * 0.20f, panel.yMax - panel.height * 0.068f,
-            panel.width * 0.17f, height));
+        AddHit("CLOSE", new Rect(panel.xMax - panel.width * 0.18f, panel.yMax - panel.height * 0.064f,
+            panel.width * 0.15f, height));
     }
 
     private static Rect Circle(float centreX, float centreY, float radius)
@@ -1496,6 +1594,30 @@ public class ChickenwarTouchControls : MonoBehaviour
             case "MVY":
                 FlipMoveY();
                 break;
+            case "R480":
+                SetResolution(480);
+                break;
+            case "R540":
+                SetResolution(540);
+                break;
+            case "R720":
+                SetResolution(720);
+                break;
+            case "RNAT":
+                SetResolution(0);
+                break;
+            case "SHOFF":
+                if (_shadows)
+                {
+                    ToggleShadows();
+                }
+                break;
+            case "SHON":
+                if (!_shadows)
+                {
+                    ToggleShadows();
+                }
+                break;
             case "SCALE-":
                 ChangeRenderScale(-0.05f);
                 break;
@@ -1622,44 +1744,67 @@ public class ChickenwarTouchControls : MonoBehaviour
             PlayerPrefs.Save();
         }
 
+        // Level first, then the overrides. The old order applied every value and then called
+        // SetQualityLevel, which replaces all of them with the project's own stored levels -
+        // which is why the presets changed nothing on the device.
+        try
+        {
+            QualitySettings.SetQualityLevel(Mathf.Clamp(_preset, 0, QualitySettings.names.Length - 1), true);
+        }
+        catch (System.Exception)
+        {
+        }
+
         QualitySettings.vSyncCount = 0;
         Application.targetFrameRate = 60;
-        QualitySettings.shadows = ShadowQuality.All;
-        QualitySettings.shadowDistance = 80f;
+        Application.backgroundLoadingPriority = ThreadPriority.Low;
         QualitySettings.skinWeights = SkinWeights.FourBones;
-        QualitySettings.antiAliasing = 0;
-        // Per-pixel light count and realtime probes are the two cheapest wins on a phone,
-        // and neither changes the art direction.
-        QualitySettings.pixelLightCount = 2;
+        QualitySettings.antiAliasing = 0;           // 4x MSAA is pure bandwidth on a tile GPU
         QualitySettings.realtimeReflectionProbes = false;
         QualitySettings.softParticles = false;
+        QualitySettings.softVegetation = false;
+        QualitySettings.billboardsFaceCameraPosition = false;
+        QualitySettings.shadowProjection = ShadowProjection.CloseFit;
+        QualitySettings.shadows = _shadows ? ShadowQuality.All : ShadowQuality.Disable;
+
+        // Async upload of textures in small slices instead of one long stall per texture.
+        QualitySettings.asyncUploadTimeSlice = 2;
+        QualitySettings.asyncUploadBufferSize = 4;
+        QualitySettings.particleRaycastBudget = 8;
 
         if (_preset == 0)
         {
-            QualitySettings.shadowDistance = 24f;
-            QualitySettings.shadows = ShadowQuality.HardOnly;
-            QualitySettings.lodBias = 0.6f;
-            QualitySettings.antiAliasing = 0;
-            QualitySettings.pixelLightCount = 1;
+            QualitySettings.shadowDistance = 20f;
+            QualitySettings.shadowCascades = 1;
+            QualitySettings.shadowResolution = ShadowResolution.Low;
+            QualitySettings.lodBias = 0.55f;
             QualitySettings.maximumLODLevel = 1;
-            Application.targetFrameRate = 60;
+            QualitySettings.pixelLightCount = 1;
+            QualitySettings.anisotropicFiltering = AnisotropicFiltering.Disable;
         }
         else if (_preset == 1)
         {
-            QualitySettings.shadowDistance = 60f;
-            QualitySettings.shadows = ShadowQuality.All;
+            QualitySettings.shadowDistance = 45f;
+            QualitySettings.shadowCascades = 2;
+            QualitySettings.shadowResolution = ShadowResolution.Medium;
             QualitySettings.lodBias = 1f;
-            QualitySettings.antiAliasing = 0;
+            QualitySettings.maximumLODLevel = 0;
+            QualitySettings.pixelLightCount = 2;
+            QualitySettings.anisotropicFiltering = AnisotropicFiltering.Enable;
         }
         else
         {
-            QualitySettings.shadowDistance = 90f;
-            QualitySettings.shadows = ShadowQuality.All;
+            QualitySettings.shadowDistance = 70f;
+            QualitySettings.shadowCascades = 4;
+            QualitySettings.shadowResolution = ShadowResolution.High;
             QualitySettings.lodBias = 1.2f;
-            QualitySettings.antiAliasing = 2;
+            QualitySettings.maximumLODLevel = 0;
+            QualitySettings.pixelLightCount = 4;
+            QualitySettings.anisotropicFiltering = AnisotropicFiltering.Enable;
         }
 
-        QualitySettings.SetQualityLevel(_preset, true);
+        QualitySettings.globalTextureMipmapLimit = _mipLimit;
+        ApplyRenderScale();
     }
 
     // ---------------------------------------------------------------------------- drawing
@@ -1841,9 +1986,9 @@ public class ChickenwarTouchControls : MonoBehaviour
         string[] values =
         {
             SignName(_signLookX), SignName(_signLookY), SignName(_signMoveX), SignName(_signMoveY),
-            _sens.ToString("0.00"), _stickScale.ToString("0.00"),
-            _renderScale.ToString("0.00"), _mipLimit.ToString(), QualityName(),
-            _hidden ? "HIDDEN" : "SHOWN",
+            ResolutionName(), _renderScale.ToString("0.00"),
+            _mipLimit.ToString(), _shadows ? "ON" : "OFF", QualityName(),
+            _sens.ToString("0.00"), _hidden ? "HIDDEN" : "SHOWN",
         };
 
         style.normal.textColor = new Color(1f, 1f, 1f, 0.52f);
@@ -1887,15 +2032,29 @@ public class ChickenwarTouchControls : MonoBehaviour
             case "MVY":
                 return "FLIP";
             case "SENS-":
-            case "STICK-":
             case "SCALE-":
             case "MIP-":
                 return "-";
             case "SENS+":
-            case "STICK+":
             case "SCALE+":
             case "MIP+":
                 return "+";
+            case "STICK-":
+                return "-";
+            case "STICK+":
+                return "+";
+            case "SHOFF":
+                return "OFF";
+            case "SHON":
+                return "ON";
+            case "R480":
+                return "480";
+            case "R540":
+                return "540";
+            case "R720":
+                return "720";
+            case "RNAT":
+                return "NATIVE";
             case "HIDE":
             case "FPS":
                 return "TOGGLE";

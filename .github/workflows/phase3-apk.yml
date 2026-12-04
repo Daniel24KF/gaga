@@ -57,7 +57,7 @@ env:
   # AssetRipper's assets untouched.
   TEXTURE_PASS: "false"
   PNG_PASS: "false"
-  PIPELINE_REV: "mobile-v29"
+  PIPELINE_REV: "mobile-v30"
 
 jobs:
   apk:
@@ -802,6 +802,10 @@ jobs:
           # device says it is laggy, so uncompressed artwork at 4K is the first thing to check.
           python3 tools/android/texture_audit.py "$PROJECT_PATH/Assets" --top 6 2>&1 | tee /tmp/diag/texture_audit.log | tail -n 3 || true
           grep -m1 '^tex_audit:' /tmp/diag/texture_audit.log | cut -c1-350 | sed 's/^/::notice title=Texture audit::/' || true
+          # Lighting, for the trees: missing lightmaps or unresolved shaders look like "bad
+          # lighting" and cost nothing to fix, unlike the AO and foliage shadows being suggested.
+          python3 tools/android/lighting_audit.py "$PROJECT_PATH/Assets" --project "$PROJECT_PATH" --top 4 2>&1 | tee /tmp/diag/lighting_audit.log | tail -n 3 || true
+          grep -m1 '^light_audit:' /tmp/diag/lighting_audit.log | cut -c1-350 | sed 's/^/::notice title=Lighting audit::/' || true
           echo "--- end inventory ---"
           set -e
 
