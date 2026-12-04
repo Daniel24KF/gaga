@@ -57,7 +57,7 @@ env:
   # AssetRipper's assets untouched.
   TEXTURE_PASS: "false"
   PNG_PASS: "false"
-  PIPELINE_REV: "mobile-v25"
+  PIPELINE_REV: "mobile-v26"
 
 jobs:
   apk:

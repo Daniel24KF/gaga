@@ -1905,11 +1905,10 @@ public class ChickenwarDiagnostics : MonoBehaviour
             int canvases = Object.FindObjectsOfType<Canvas>().Length;
             int uguiText = Object.FindObjectsOfType<UnityEngine.UI.Text>().Length;
             int graphics = Object.FindObjectsOfType<UnityEngine.UI.Graphic>().Length;
-            System.Type tmp = Type.GetType("TMPro.TextMeshProUGUI, Unity.TextMeshPro");
+            System.Type tmp = System.Type.GetType("TMPro.TextMeshProUGUI, Unity.TextMeshPro");
             int tmpText = tmp != null ? Object.FindObjectsOfType(tmp).Length : -1;
-            int uiDocs = Type.GetType("UnityEngine.UIElements.UIDocument, UnityEngine.UIElementsModule") != null
-                ? Object.FindObjectsOfType(Type.GetType("UnityEngine.UIElements.UIDocument, UnityEngine.UIElementsModule")).Length
-                : -1;
+            System.Type docType = System.Type.GetType("UnityEngine.UIElements.UIDocument, UnityEngine.UIElementsModule");
+            int uiDocs = docType != null ? Object.FindObjectsOfType(docType).Length : -1;
             int raycasters = Object.FindObjectsOfType<UnityEngine.EventSystems.BaseRaycaster>().Length;
             _probes.Add($"ui: canvas={canvases} text={uguiText} graphic={graphics} tmp={tmpText} "
                         + $"uidoc={uiDocs} raycaster={raycasters} cursor={Cursor.lockState}");
