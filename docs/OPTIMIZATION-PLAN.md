@@ -164,6 +164,52 @@ reading distance.
 
 ---
 
+## Lighting on the trees — why "add AO and shadows" is the wrong first move
+
+The suggestion was: add ambient occlusion and shadows to fix the ugly lighting on
+trees. Both parts are worth taking seriously, and both would make the current build
+worse if done now, because they are *effects* being prescribed for what is very
+likely a *correctness* bug.
+
+**The diagnosis to rule out first.** This project is a reconstruction: AssetRipper
+rebuilt scenes, materials and meshes out of a built game. Three things commonly do
+not survive that trip, and all three make foliage look flat, evenly lit and wrong:
+
+1. **Baked lightmaps.** The `.exr` lightmap textures and the `LightingData` asset are
+   referenced by GUID. If they did not export, every surface falls back to a flat
+   ambient term — trees stop having the dappled light they were baked with, and no
+   amount of added AO will reproduce it.
+2. **Broken shader references.** A material whose shader GUID did not resolve renders
+   with a fallback: usually flat diffuse, sometimes the error shader. This looks
+   exactly like "bad lighting" and is invisible in a screenshot review.
+3. **Colour space.** If the project imports as Gamma while the art was authored for
+   Linear, everything washes out — the earlier "over-bright rendering" complaint fits
+   this precisely.
+
+All three are cheap or free to fix, and fixing them *reduces* GPU cost rather than
+adding to it. So they come first, and they can be checked without a device:
+
+`tools/android/lighting_audit.py` counts lightmap textures and LightingData assets,
+finds materials whose shader GUID resolves to nothing, counts ReflectionProbes in
+scenes, and reports the colour space from `ProjectSettings`. One build, no device,
+answers all three questions.
+
+**Then, and only then, the effects — with their real prices:**
+
+| Effect | What it costs on a phone | Honest verdict |
+|--------|--------------------------|----------------|
+| Screen-space AO (post stack) | 2–4 ms at 1080p, more at 1440p; needs depth+normals, breaks on foliage alpha | Adds contact darkening to trunks and under growth. Worth it **only** on the High preset, at half resolution, after the frame budget is known |
+| Realtime shadows from foliage | The most expensive thing in this list: every alpha-tested leaf quad becomes a shadow caster, sampled in every cascade | Do not enable globally. If shadows are wanted on trees, they must be **baked**, or limited to a short cascade (≤ 20 m) around the player |
+| Baked AO in vertex colour / lightmap | ~zero runtime cost | The correct answer for foliage. Precomputed, no per-frame sampling |
+| Fake AO: darkening decals at tree bases | one extra draw call per variety | Cheapest visible win if the baked data really is gone |
+
+**Order of operations for graphics, then:** correctness (lightmaps, shaders, colour
+space) → measure → cheap fakes (mip limit, presets) → optional SSAO on High only →
+baked alternatives. AO is a thing to add when the game runs at 60 and has frame time
+to spare, not a thing to add while it is being reported as "incredibly laggy".
+Adding AO and foliage shadows to the current build would take the frame rate
+backwards and make the trees look *darker* rather than *better lit*.
+
 ## Verification protocol (every build, same script)
 
 1. Five scenes: main menu, loadout, then four maps — 60 s each.
