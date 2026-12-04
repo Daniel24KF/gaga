@@ -34,6 +34,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("assets")
     parser.add_argument("--target", type=int, default=1024)
+    parser.add_argument("--compression", type=int, default=-1,
+                        help="rewrite textureCompression (1 = Compressed, 2 = CompressedHQ)")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--top", type=int, default=8)
     args = parser.parse_args()
@@ -43,6 +45,7 @@ def main():
         return 0
 
     scanned = changed = skipped_data = already = 0
+    recoded = 0
     saved = 0
     examples = []
 
@@ -69,6 +72,8 @@ def main():
                 continue
 
             lowered = name.lower()
+            if args.compression >= 0 and args.compression != current:
+                pass
             if any(token in lowered for token in SKIP_TOKENS):
                 skipped_data += 1
                 continue
@@ -78,6 +83,13 @@ def main():
             changed += 1
             if len(examples) < args.top:
                 examples.append("%s %d->%d" % (os.path.basename(name)[:-5], current, args.target))
+
+            if args.compression >= 0:
+                # Format, not size: CompressedHQ keeps a higher-quality block mode and costs
+                # more memory for a difference nobody sees at phone viewing distance.
+                import re as _re
+                text = _re.sub(r"(textureCompression:\s*)\d+", r"\g<1>%d" % args.compression, text)
+                recoded += 1
 
             if args.dry_run:
                 continue
@@ -89,9 +101,9 @@ def main():
                 pass
 
     print("tex_meta_cap: scanned=%d changed=%d already=%d skipped_data=%d target=%d "
-          "pixelAreaSavedMP=%.1f%s"
+          "pixelAreaSavedMP=%.1f recoded=%d%s"
           % (scanned, changed, already, skipped_data, args.target,
-             saved / 1048576.0, " (dry-run)" if args.dry_run else ""))
+             saved / 1048576.0, recoded, " (dry-run)" if args.dry_run else ""))
     if examples:
         print("tex_meta_cap: %s" % ", ".join(examples))
     return 0

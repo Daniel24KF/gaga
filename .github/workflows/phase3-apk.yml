@@ -58,7 +58,7 @@ env:
   TEXTURE_PASS: "false"
   PNG_PASS: "false"
   TEXTURE_META_PASS: "true"
-  PIPELINE_REV: "mobile-v32"
+  PIPELINE_REV: "mobile-v33"
 
 jobs:
   apk:
@@ -818,10 +818,43 @@ jobs:
           # already set to compressed. Memory is count times area, so the cap is the lever.
           # This edits .meta files only - no image is resampled, so nothing that samples a
           # texture can receive corrupted data, which is what broke deployment before.
-          python3 tools/android/texture_meta_cap.py "$PROJECT_PATH/Assets" --target 1024 --top 6 \
+          python3 tools/android/texture_meta_cap.py "$PROJECT_PATH/Assets" --target 1024 --compression 1 --top 6 \
             2>&1 | tee /tmp/diag/texture_meta_cap.log | tail -n 3
           grep -m1 '^tex_meta_cap:' /tmp/diag/texture_meta_cap.log | cut -c1-320 \
             | sed 's/^/::notice title=Texture meta cap::/' || true
+          set -e
+
+      - name: Material and audio import passes (metadata only)
+        if: env.DRY_RUN != 'true'
+        run: |
+          set +e
+          # White shapes on the device (scope lens, window, foliage cards) are materials whose
+          # texture GUID resolves to nothing. Fill those GUIDs with transparent placeholders so
+          # the reference resolves and the glare disappears - only GUIDs that are already missing
+          # are touched.
+          python3 tools/android/material_audit.py "$PROJECT_PATH/Assets" --fill --top 8 \
+            2>&1 | tee /tmp/diag/material_audit.log | tail -n 10
+          grep -m1 '^material_audit:' /tmp/diag/material_audit.log | cut -c1-320 \
+            | sed 's/^/::notice title=Material audit::/' || true
+
+          # Instancing: the project ships VisualDesignCafe's instancing library, so the art was
+          # authored for it; AssetRipper rebuilds the flag off.
+          python3 tools/android/material_instancing.py "$PROJECT_PATH/Assets" 2>&1 \
+            | tee /tmp/diag/material_instancing.log | tail -n 2
+          grep -m1 '^material_instancing:' /tmp/diag/material_instancing.log | cut -c1-300 \
+            | sed 's/^/::notice title=Instancing::/' || true
+
+          # Meshes: a readable mesh keeps a second full copy in RAM; compression shrinks the first.
+          python3 tools/android/mesh_meta_pass.py "$PROJECT_PATH/Assets" 2>&1 \
+            | tee /tmp/diag/mesh_meta_pass.log | tail -n 2
+          grep -m1 '^mesh_meta_pass:' /tmp/diag/mesh_meta_pass.log | cut -c1-300 \
+            | sed 's/^/::notice title=Mesh pass::/' || true
+
+          # Audio: stream long clips, Vorbis for the rest.
+          python3 tools/android/audio_meta_pass.py "$PROJECT_PATH/Assets" 2>&1 \
+            | tee /tmp/diag/audio_meta_pass.log | tail -n 2
+          grep -m1 '^audio_meta_pass:' /tmp/diag/audio_meta_pass.log | cut -c1-300 \
+            | sed 's/^/::notice title=Audio pass::/' || true
           set -e
 
       - name: Shrink the PNG payload (M4, 96 % of the APK lives in assets/)

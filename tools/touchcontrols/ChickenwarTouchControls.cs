@@ -85,6 +85,7 @@ public class ChickenwarTouchControls : MonoBehaviour
     private const string PrefResTarget = "cw_res_target";
     private const string PrefShadows = "cw_shadows";
     private const string PrefSkyLight = "cw_sky_light";
+    private const string PrefWarm = "cw_warm_shaders";
     private const string PrefStick = "cw_stick_scale";
     private const string PrefPreset = "cw_quality";
     private const string PrefHidden = "cw_hidden";
@@ -150,6 +151,7 @@ public class ChickenwarTouchControls : MonoBehaviour
     private int _resTarget;
     private bool _shadows = true;
     private bool _skyLight = true;
+    private bool _warmShaders;
     private string _lightingScene;
     private float _autoAt;
     private int _autoStrikes;
@@ -189,6 +191,7 @@ public class ChickenwarTouchControls : MonoBehaviour
     {
         "LOOK X", "LOOK Y", "MOVE X", "MOVE Y", "RESOLUTION", "RENDER SCALE",
         "MIPMAP LIMIT", "SHADOWS", "QUALITY", "SENSITIVITY", "CONTROLS", "SKY LIGHT",
+        "SHADER WARM",
     };
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
@@ -241,6 +244,7 @@ public class ChickenwarTouchControls : MonoBehaviour
         _resTarget = PlayerPrefs.GetInt(PrefResTarget, 0);
         _shadows = PlayerPrefs.GetInt(PrefShadows, 1) == 1;
         _skyLight = PlayerPrefs.GetInt(PrefSkyLight, 1) == 1;
+        _warmShaders = PlayerPrefs.GetInt(PrefWarm, 0) == 1;
         _stickScale = PlayerPrefs.GetFloat(PrefStick, 1f);
         _preset = PlayerPrefs.GetInt(PrefPreset, 1);
         _hidden = PlayerPrefs.GetInt(PrefHidden, 0) == 1;
@@ -1019,6 +1023,66 @@ public class ChickenwarTouchControls : MonoBehaviour
                 // HDR costs a float render target and a resolve - the first thing to drop on Low.
                 camera.allowHDR = false;
             }
+
+            // Draw distance is the honest version of the "occlusion" that was suggested: with no
+            // occlusion bake in the reconstruction, every object in front of the camera is
+            // submitted, so the only cheap control left is how far in front.
+            float limit = _preset == 0 ? 180f : (_preset == 1 ? 260f : 400f);
+            camera.farClipPlane = Mathf.Min(camera.farClipPlane, limit);
+        }
+    }
+
+    // Foliage is almost always alpha-tested cards. Each one becomes a shadow caster in every
+    // cascade, which is the single most expensive way to draw a tree. They keep receiving shadows
+    // and keep drawing; they just stop casting.
+    private void CullFoliageShadowCasters()
+    {
+        try
+        {
+            Renderer[] renderers = Object.FindObjectsOfType<Renderer>();
+            int culled = 0;
+            for (int index = 0; index < renderers.Length; index++)
+            {
+                Renderer renderer = renderers[index];
+                if (renderer == null || renderer.shadowCastingMode == UnityEngine.Rendering.ShadowCastingMode.Off)
+                {
+                    continue;
+                }
+
+                string name = renderer.gameObject.name.ToLowerInvariant();
+                if (name.Contains("tree") || name.Contains("leaf") || name.Contains("bush")
+                    || name.Contains("grass") || name.Contains("foliage") || name.Contains("plant")
+                    || name.Contains("fern") || name.Contains("branch"))
+                {
+                    renderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+                    culled++;
+                }
+            }
+
+            if (culled > 0)
+            {
+                Log("perf: foliage shadow casters off (" + culled + ")");
+            }
+        }
+        catch (System.Exception)
+        {
+        }
+    }
+
+    private void WarmShaders()
+    {
+        // Compiles every shader variant up front. It removes the stutter the first time a
+        // material is seen, at the price of a freeze now - which is why it is a switch, and why
+        // it ships off.
+        try
+        {
+            float started = Time.realtimeSinceStartup;
+            Shader.WarmupAllShaders();
+            Log("perf: shader warmup took " + (Time.realtimeSinceStartup - started).ToString("0.0") + "s");
+        }
+        catch (System.Exception exception)
+        {
+            Log("perf: shader warmup failed - " + exception.Message);
         }
     }
 
@@ -1028,6 +1092,7 @@ public class ChickenwarTouchControls : MonoBehaviour
         EnableDynamicResolution();
         TuneCameras();
         TuneTerrains();
+        CullFoliageShadowCasters();
         if (!_skyLight)
         {
             return;
@@ -1181,8 +1246,8 @@ public class ChickenwarTouchControls : MonoBehaviour
         return new Rect((Screen.width - width) * 0.5f, (Screen.height - height) * 0.5f, width, height);
     }
 
-    private const int PanelRows = 12;
-    private const float PanelRowHeight = 0.075f;
+    private const int PanelRows = 13;
+    private const float PanelRowHeight = 0.068f;
 
     private void PanelButton(Rect panel, int row, int column, int count, string label, float widthFactor)
     {
@@ -1233,6 +1298,8 @@ public class ChickenwarTouchControls : MonoBehaviour
         PanelButton(panel, 10, 2, 3, "STICK+", 0.075f);
         PanelButton(panel, 11, 0, 2, "SKYOFF", 0.085f);
         PanelButton(panel, 11, 1, 2, "SKYON", 0.085f);
+        PanelButton(panel, 12, 0, 2, "WARMOFF", 0.085f);
+        PanelButton(panel, 12, 1, 2, "WARMON", 0.085f);
 
         float height = panel.height * PanelRowHeight * 0.7f;
         AddHit("CLOSE", new Rect(panel.xMax - panel.width * 0.18f, panel.yMax - panel.height * 0.064f,
@@ -1750,6 +1817,17 @@ public class ChickenwarTouchControls : MonoBehaviour
             case "RNAT":
                 SetResolution(0);
                 break;
+            case "WARMOFF":
+                _warmShaders = false;
+                PlayerPrefs.SetInt(PrefWarm, 0);
+                PlayerPrefs.Save();
+                break;
+            case "WARMON":
+                _warmShaders = true;
+                PlayerPrefs.SetInt(PrefWarm, 1);
+                PlayerPrefs.Save();
+                WarmShaders();
+                break;
             case "SKYOFF":
                 if (_skyLight)
                 {
@@ -1962,10 +2040,15 @@ public class ChickenwarTouchControls : MonoBehaviour
             QualitySettings.anisotropicFiltering = AnisotropicFiltering.Enable;
         }
 
+        // Physics at 50 Hz instead of the default 50/60: on Low the saving is real and the feel
+        // cost is contained, and it is the only gameplay constant this layer touches.
+        Time.fixedDeltaTime = _preset == 0 ? 0.0333f : 0.02f;
+
         QualitySettings.globalTextureMipmapLimit = _mipLimit;
         ApplyRenderScale();
         TuneCameras();
         TuneTerrains();
+        CullFoliageShadowCasters();
     }
 
     // ---------------------------------------------------------------------------- drawing
@@ -2166,6 +2249,7 @@ public class ChickenwarTouchControls : MonoBehaviour
             ResolutionName(), _renderScale.ToString("0.00"),
             _mipLimit.ToString(), _shadows ? "ON" : "OFF", QualityName(),
             _sens.ToString("0.00"), _hidden ? "HIDDEN" : "SHOWN", _skyLight ? "ON" : "OFF",
+            _warmShaders ? "ON" : "OFF",
         };
 
         style.normal.textColor = new Color(1f, 1f, 1f, 0.52f);
@@ -2220,6 +2304,10 @@ public class ChickenwarTouchControls : MonoBehaviour
                 return "-";
             case "STICK+":
                 return "+";
+            case "WARMOFF":
+                return "OFF";
+            case "WARMON":
+                return "ON";
             case "SKYOFF":
                 return "OFF";
             case "SKYON":

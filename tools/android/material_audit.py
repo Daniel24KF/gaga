@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Find materials that reference something the reconstruction does not contain.
+
+On the device these show up as blinding white shapes: a material whose texture GUID
+resolves to nothing renders white, and the sniper scope, the window frame and the
+foliage cards all showed exactly that. This tool resolves every GUID a material
+references against the .meta files that exist, reports the count, and can write a
+transparent placeholder at the missing GUID so the shape stops shouting.
+
+Placeholders are 4x4 fully transparent PNGs with a hand-written .meta carrying the
+missing GUID, so Unity imports them and the reference resolves. Nothing else in the
+project is touched.
+"""
+import argparse
+import os
+import re
+import zlib
+import struct
+import sys
+
+GUID = re.compile(r"guid:\s*([0-9a-fA-F]{32})", re.IGNORECASE)
+
+META_TEMPLATE = """fileFormatVersion: 2
+guid: {guid}
+TextureImporter:
+  internalIDToNameTable: []
+  externalObjects: {{}}
+  serializedVersion: 12
+  mipmaps:
+    mipMapMode: 0
+    enableMipMap: 0
+  isReadable: 0
+  sRGBTexture: 1
+  alphaTestReferenceValue: 0.5
+  alphaIsTransparency: 1
+  textureType: 0
+  textureShape: 1
+  maxTextureSize: 4
+  textureCompression: 1
+  compressionQuality: 50
+  mipmapFilter: 0
+  wrapU: 1
+  wrapV: 1
+  filterMode: 1
+  aniso: 0
+  userData:
+  assetBundleName:
+  assetBundleVariant:
+"""
+
+
+def transparent_png(path):
+    """4x4 RGBA PNG, all zero, written without depending on Pillow."""
+    width = height = 4
+    raw = b"".join(b"\x00" + b"\x00" * (width * 4) for _ in range(height))
+
+    def chunk(tag, data):
+        body = tag + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    blob = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
+    with open(path, "wb") as handle:
+        handle.write(blob)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("assets")
+    parser.add_argument("--fill", action="store_true", help="write transparent placeholders")
+    parser.add_argument("--top", type=int, default=10)
+    args = parser.parse_args()
+
+    assets = args.assets
+    if not os.path.isdir(assets):
+        print("material_audit: no Assets directory")
+        return 0
+
+    known = set()
+    for root, _dirs, files in os.walk(assets):
+        for name in files:
+            if not name.endswith(".meta"):
+                continue
+            try:
+                with open(os.path.join(root, name), "r", encoding="utf-8", errors="replace") as handle:
+                    head = handle.read(400)
+            except OSError:
+                continue
+            match = GUID.search(head)
+            if match:
+                known.add(match.group(1).lower())
+
+    materials = 0
+    resolved = 0
+    missing = {}
+    for root, _dirs, files in os.walk(assets):
+        for name in files:
+            if not name.endswith(".mat"):
+                continue
+            materials += 1
+            path = os.path.join(root, name)
+            try:
+                with open(path, "r", encoding="utf-8", errors="replace") as handle:
+                    text = handle.read()
+            except OSError:
+                continue
+            for value in GUID.findall(text):
+                value = value.lower()
+                if value in known:
+                    resolved += 1
+                    continue
+                missing.setdefault(value, []).append(os.path.relpath(path, assets))
+
+    filled = 0
+    if args.fill and missing:
+        out = os.path.join(assets, "ChickenwarPlaceholders")
+        os.makedirs(out, exist_ok=True)
+        for guid, users in missing.items():
+            base = os.path.join(out, "missing_" + guid[:12])
+            if not os.path.exists(base + ".png"):
+                transparent_png(base + ".png")
+                with open(base + ".png.meta", "w", encoding="utf-8") as handle:
+                    handle.write(META_TEMPLATE.format(guid=guid))
+            filled += 1
+
+    print("material_audit: materials=%d refs_resolved=%d distinct_missing=%d users=%d filled=%d"
+          % (materials, resolved, len(missing), sum(len(v) for v in missing.values()), filled))
+    for guid, users in list(missing.items())[: args.top]:
+        print("material_audit: missing %s in %s" % (guid[:12], ", ".join(sorted(set(users))[:3])))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
