@@ -79,6 +79,8 @@ public class ChickenwarTouchControls : MonoBehaviour
     private const string PrefSignMoveX = "cw_sign_move_x";
     private const string PrefSignMoveY = "cw_sign_move_y";
     private const string PrefScale = "cw_render_scale";
+    private const string PrefVersion = "cw_prefs_version";
+    private const int PrefsVersion = 3;
     private const string PrefMipLimit = "cw_mip_limit";
     private const string PrefStick = "cw_stick_scale";
     private const string PrefPreset = "cw_quality";
@@ -111,6 +113,11 @@ public class ChickenwarTouchControls : MonoBehaviour
     private readonly Dictionary<int, string> _buttonTouch = new Dictionary<int, string>();
     private readonly Dictionary<int, Vector2> _lastPosition = new Dictionary<int, Vector2>();
     private readonly HashSet<int> _alive = new HashSet<int>();
+    private readonly HashSet<Key> _pushedKeys = new HashSet<Key>();
+    private Key[] _keyBuffer = new Key[8];
+    private bool _pushedFire;
+    private bool _pushedAim;
+    private Vector2 _pushedPosition = new Vector2(-1f, -1f);
     private readonly List<int> _released = new List<int>();
     private readonly List<Hit> _hits = new List<Hit>();
     private readonly List<RaycastResult> _raycastResults = new List<RaycastResult>();
@@ -197,16 +204,31 @@ public class ChickenwarTouchControls : MonoBehaviour
         // the camera the wrong way on both axes, and pushing the stick forward walks backward.
         // The panel carries one switch per axis, and the values are written to the log so the
         // next report is a number instead of a sentence.
-        _signLookX = LoadSign(PrefSignLookX, -1);
+        // Third report, third answer for the horizontal axis: flipped reads wrong, so it ships
+        // unflipped, and values saved by earlier builds are discarded rather than migrated.
+        if (PlayerPrefs.GetInt(PrefVersion, 0) < PrefsVersion)
+        {
+            PlayerPrefs.SetInt(PrefVersion, PrefsVersion);
+            PlayerPrefs.SetInt(PrefSignLookX, 1);
+            PlayerPrefs.SetInt(PrefSignLookY, -1);
+            PlayerPrefs.SetInt(PrefSignMoveX, 1);
+            PlayerPrefs.SetInt(PrefSignMoveY, -1);
+            PlayerPrefs.SetFloat(PrefScale, 0.85f);
+            PlayerPrefs.SetInt(PrefMipLimit, 1);
+            PlayerPrefs.SetInt(PrefFps, 1);
+            PlayerPrefs.Save();
+        }
+
+        _signLookX = LoadSign(PrefSignLookX, 1);
         _signLookY = LoadSign(PrefSignLookY, -1);
         _signMoveX = LoadSign(PrefSignMoveX, 1);
         _signMoveY = LoadSign(PrefSignMoveY, -1);
-        _renderScale = PlayerPrefs.GetFloat(PrefScale, 1f);
-        _mipLimit = PlayerPrefs.GetInt(PrefMipLimit, 0);
+        _renderScale = PlayerPrefs.GetFloat(PrefScale, 0.85f);
+        _mipLimit = PlayerPrefs.GetInt(PrefMipLimit, 1);
         _stickScale = PlayerPrefs.GetFloat(PrefStick, 1f);
         _preset = PlayerPrefs.GetInt(PrefPreset, 1);
         _hidden = PlayerPrefs.GetInt(PrefHidden, 0) == 1;
-        _showFps = PlayerPrefs.GetInt(PrefFps, 0) == 1;
+        _showFps = PlayerPrefs.GetInt(PrefFps, 1) == 1;
 
         Application.targetFrameRate = 60;
         QualitySettings.vSyncCount = 0;
@@ -857,10 +879,13 @@ public class ChickenwarTouchControls : MonoBehaviour
         float stickRadius = unit * 0.100f * scale;
         Rect safe = Screen.safeArea;
 
-        // Bottom-left thumb, kept inside the safe area so a gesture bar cannot eat it.
-        _stickCentre = new Vector2(
-            Mathf.Max(safe.xMin + stickRadius * 1.30f, unit * 0.175f),
-            Mathf.Max(safe.yMin + stickRadius * 1.30f, unit * 0.255f));
+        // Two coordinate systems meet here, and mixing them is what parked every control near the
+        // top of the screen: Screen.safeArea and touch positions are measured from the BOTTOM,
+        // OnGUI rects are measured from the TOP. Arithmetic happens in screen space, rects are
+        // built in GUI space, and the conversion happens once, in ToGui.
+        _stickCentre = ToGui(new Vector2(
+            Mathf.Max(safe.xMin + stickRadius * 1.35f, unit * 0.180f),
+            safe.yMin + Mathf.Max(stickRadius * 1.35f, unit * 0.190f)));
 
         if (_panelOpen)
         {
@@ -876,31 +901,37 @@ public class ChickenwarTouchControls : MonoBehaviour
 
         AddHit("MOVE", Circle(_stickCentre.x, _stickCentre.y, stickRadius * 1.25f));
 
-        // Bottom-right thumb pivot, then two arcs around it - the shape a thumb actually
-        // sweeps. A row of grey boxes is not that shape, which is why it read as clutter.
+        // Bottom-right thumb pivot, then two arcs around it - the shape a thumb actually sweeps.
         float inset = Screen.width - safe.xMax;
-        float pivotX = Screen.width - inset - unit * 0.175f;
-        float pivotY = safe.yMin + unit * 0.165f;
+        Vector2 pivot = new Vector2(Screen.width - inset - unit * 0.185f,
+                                    safe.yMin + unit * 0.185f);
+
         float big = unit * 0.058f * scale;
         float small = unit * 0.041f * scale;
 
-        AddHit("FIRE", Circle(pivotX, pivotY, big));
+        Vector2 fire = ToGui(pivot);
+        AddHit("FIRE", Circle(fire.x, fire.y, big));
 
-        Vector2 aim = Polar(pivotX, pivotY, unit * 0.150f, 152f);
-        Vector2 jump = Polar(pivotX, pivotY, unit * 0.150f, 104f);
-        Vector2 reload = Polar(pivotX, pivotY, unit * 0.165f, 58f);
-        Vector2 sprint = Polar(pivotX, pivotY, unit * 0.262f, 150f);
-        Vector2 crouch = Polar(pivotX, pivotY, unit * 0.268f, 196f);
-        Vector2 use = Polar(pivotX, pivotY, unit * 0.276f, 100f);
+        AddHitAt("AIM", pivot, unit * 0.150f, 148f, small);
+        AddHitAt("JUMP", pivot, unit * 0.150f, 104f, small);
+        AddHitAt("RELOAD", pivot, unit * 0.165f, 58f, small);
+        AddHitAt("SPRINT", pivot, unit * 0.262f, 150f, small * 0.92f);
+        AddHitAt("CROUCH", pivot, unit * 0.268f, 194f, small * 0.92f);
+        AddHitAt("USE", pivot, unit * 0.276f, 100f, small * 0.82f);
 
-        AddHit("AIM", Circle(aim.x, aim.y, small));
-        AddHit("JUMP", Circle(jump.x, jump.y, small));
-        AddHit("RELOAD", Circle(reload.x, reload.y, small));
-        AddHit("SPRINT", Circle(sprint.x, sprint.y, small * 0.92f));
-        AddHit("CROUCH", Circle(crouch.x, crouch.y, small * 0.92f));
-        AddHit("USE", Circle(use.x, use.y, small * 0.82f));
         AddHit("LIGHT", Circle(_stickCentre.x + stickRadius * 1.95f,
-            _stickCentre.y + stickRadius * 1.15f, small * 0.82f));
+            _stickCentre.y - stickRadius * 1.15f, small * 0.82f));
+    }
+
+    private static Vector2 ToGui(Vector2 screenPoint)
+    {
+        return new Vector2(screenPoint.x, Screen.height - screenPoint.y);
+    }
+
+    private void AddHitAt(string label, Vector2 pivot, float radius, float degrees, float size)
+    {
+        Vector2 point = ToGui(Polar(pivot.x, pivot.y, radius, degrees));
+        AddHit(label, Circle(point.x, point.y, size));
     }
 
     private static Vector2 Polar(float centreX, float centreY, float radius, float degrees)
@@ -1509,6 +1540,23 @@ public class ChickenwarTouchControls : MonoBehaviour
             ? new Vector2(_uiPosition.x, _uiPosition.y)
             : new Vector2(Screen.width * 0.5f, Screen.height * 0.5f);
 
+        bool fire = _fire || _uiTouch >= 0;
+
+        // A finger that is not moving produces no new information, and queueing an identical
+        // event every frame costs the input system a queue entry and a wake-up for nothing.
+        if (_lookDelta.sqrMagnitude < 0.000001f
+            && Mathf.Abs(_wheel) < 0.000001f
+            && fire == _pushedFire
+            && _aim == _pushedAim
+            && (position - _pushedPosition).sqrMagnitude < 0.01f)
+        {
+            return;
+        }
+
+        _pushedFire = fire;
+        _pushedAim = _aim;
+        _pushedPosition = position;
+
         MouseState state = new MouseState
         {
             position = position,
@@ -1516,7 +1564,7 @@ public class ChickenwarTouchControls : MonoBehaviour
             scroll = new Vector2(0f, _wheel),
         };
 
-        state = state.WithButton(MouseButton.Left, _fire || _uiTouch >= 0);
+        state = state.WithButton(MouseButton.Left, fire);
         state = state.WithButton(MouseButton.Right, _aim);
 
         _lookDelta = Vector2.zero;
@@ -1526,9 +1574,42 @@ public class ChickenwarTouchControls : MonoBehaviour
 
     private void PushKeyboard()
     {
-        Key[] keys = new Key[_held.Count];
-        _held.CopyTo(keys);
-        InputSystem.QueueStateEvent(_keyboard, new KeyboardState(keys));
+        // The previous version allocated a Key[] every frame - at 120 fps that is pure garbage
+        // for no reason. One reusable buffer, and an event only when the held set changed.
+        bool changed = _held.Count != _pushedKeys.Count;
+        if (!changed)
+        {
+            foreach (Key key in _held)
+            {
+                if (!_pushedKeys.Contains(key))
+                {
+                    changed = true;
+                    break;
+                }
+            }
+        }
+
+        if (!changed)
+        {
+            return;
+        }
+
+        if (_keyBuffer.Length < _held.Count)
+        {
+            _keyBuffer = new Key[Mathf.NextPowerOfTwo(_held.Count + 4)];
+        }
+
+        _pushedKeys.Clear();
+        int index = 0;
+        foreach (Key key in _held)
+        {
+            _keyBuffer[index++] = key;
+            _pushedKeys.Add(key);
+        }
+
+        Key[] pressed = new Key[index];
+        System.Array.Copy(_keyBuffer, pressed, index);
+        InputSystem.QueueStateEvent(_keyboard, new KeyboardState(pressed));
     }
 
     // ------------------------------------------------------------------------- presets
@@ -1585,6 +1666,13 @@ public class ChickenwarTouchControls : MonoBehaviour
     private void OnGUI()
     {
         if (!_layoutReady || _dormant)
+        {
+            return;
+        }
+
+        // IMGUI runs Layout, Repaint (and input) events every frame. Everything below is drawing,
+        // so it belongs to Repaint alone; doing it for every event is pure waste on a phone.
+        if (Event.current != null && Event.current.type != EventType.Repaint)
         {
             return;
         }
@@ -1839,7 +1927,23 @@ public class ChickenwarTouchControls : MonoBehaviour
             + " lookX=" + _instance._signLookX + " lookY=" + _instance._signLookY
             + " moveX=" + _instance._signMoveX + " moveY=" + _instance._signMoveY
             + " sens=" + _instance._sens.ToString("0.00")
+            + " buffer=" + BufferScale().ToString("0.00")
+            + " screen=" + Screen.width + "x" + Screen.height
             + " controls=" + (_instance._hidden ? "hidden" : "shown");
+    }
+
+    private static float BufferScale()
+    {
+        // Readback of the dynamic-resolution factor: if this stays 1.00 the lever is a no-op in
+        // this pipeline, and the log says so instead of the panel pretending otherwise.
+        try
+        {
+            return UnityEngine.ScalableBufferManager.widthScaleFactor;
+        }
+        catch (System.Exception)
+        {
+            return -1f;
+        }
     }
 
     private string QualityName()

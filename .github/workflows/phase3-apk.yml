@@ -57,7 +57,7 @@ env:
   # AssetRipper's assets untouched.
   TEXTURE_PASS: "false"
   PNG_PASS: "false"
-  PIPELINE_REV: "mobile-v28"
+  PIPELINE_REV: "mobile-v29"
 
 jobs:
   apk:
@@ -798,6 +798,10 @@ jobs:
             [ "${count:-0}" -gt 0 ] && echo "  .$ext  ${size}MB  $count files"
           done
           python3 tools/android/classify_assets.py "$PROJECT_PATH/Assets" --top 8 2>&1 | tail -n 12 || true
+          # What the textures are, before a single frame is drawn: the payload is 4.8 GB and the
+          # device says it is laggy, so uncompressed artwork at 4K is the first thing to check.
+          python3 tools/android/texture_audit.py "$PROJECT_PATH/Assets" --top 6 2>&1 | tee /tmp/diag/texture_audit.log | tail -n 3 || true
+          grep -m1 '^tex_audit:' /tmp/diag/texture_audit.log | cut -c1-350 | sed 's/^/::notice title=Texture audit::/' || true
           echo "--- end inventory ---"
           set -e
 
