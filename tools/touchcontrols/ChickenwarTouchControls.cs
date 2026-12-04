@@ -962,10 +962,72 @@ public class ChickenwarTouchControls : MonoBehaviour
         }
     }
 
+    // Terrain is where the frame time goes in a map full of trees: tree distance, billboard
+    // distance and detail-object distance decide how much foliage is submitted at all. These are
+    // runtime-only, reversible, and they touch nothing the game baked.
+    private void TuneTerrains()
+    {
+        Terrain[] terrains = Object.FindObjectsOfType<Terrain>();
+        for (int index = 0; index < terrains.Length; index++)
+        {
+            Terrain terrain = terrains[index];
+            if (terrain == null)
+            {
+                continue;
+            }
+
+            if (_preset == 0)
+            {
+                terrain.treeDistance = 120f;
+                terrain.treeBillboardDistance = 60f;
+                terrain.detailObjectDistance = 35f;
+                terrain.heightmapPixelError = 22f;
+            }
+            else if (_preset == 1)
+            {
+                terrain.treeDistance = 200f;
+                terrain.treeBillboardDistance = 90f;
+                terrain.detailObjectDistance = 70f;
+                terrain.heightmapPixelError = 12f;
+            }
+            else
+            {
+                terrain.treeDistance = 320f;
+                terrain.treeBillboardDistance = 140f;
+                terrain.detailObjectDistance = 120f;
+                terrain.heightmapPixelError = 5f;
+            }
+
+            terrain.Flush();
+        }
+    }
+
+    private void TuneCameras()
+    {
+        Camera[] cameras = Camera.allCameras;
+        for (int index = 0; index < cameras.Length; index++)
+        {
+            Camera camera = cameras[index];
+            if (camera == null)
+            {
+                continue;
+            }
+
+            camera.allowMSAA = false;   // the game resolves through the quality setting anyway
+            if (_preset == 0)
+            {
+                // HDR costs a float render target and a resolve - the first thing to drop on Low.
+                camera.allowHDR = false;
+            }
+        }
+    }
+
     private void ApplySkyLighting()
     {
         _lightingScene = UnityEngine.SceneManagement.SceneManager.GetActiveScene().name;
         EnableDynamicResolution();
+        TuneCameras();
+        TuneTerrains();
         if (!_skyLight)
         {
             return;
@@ -1902,6 +1964,8 @@ public class ChickenwarTouchControls : MonoBehaviour
 
         QualitySettings.globalTextureMipmapLimit = _mipLimit;
         ApplyRenderScale();
+        TuneCameras();
+        TuneTerrains();
     }
 
     // ---------------------------------------------------------------------------- drawing
