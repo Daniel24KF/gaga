@@ -1923,13 +1923,16 @@ public class ChickenwarDiagnostics : MonoBehaviour
     private float _perfAt;
 
     // Frame budget, in the game's own numbers. ProfilerRecorder is the only runtime source for
-    // draw calls; every recorder is created inside its own try/catch because a marker that does
-    // not exist in a stripped player must degrade to -1, not take the build down.
-    private UnityEngine.Profiling.ProfilerRecorder _batches;
-    private UnityEngine.Profiling.ProfilerRecorder _setPass;
-    private UnityEngine.Profiling.ProfilerRecorder _triangles;
-    private UnityEngine.Profiling.ProfilerRecorder _textureMemory;
-    private UnityEngine.Profiling.ProfilerRecorder _gcAlloc;
+    // draw calls, but it lives in Unity.Profiling.CoreModule while Profiler lives in
+    // UnityEngine.Profiling - and guessing which namespace a type is in has cost this project
+    // three hour-long builds. So it is reached by reflection: a type that is not there degrades
+    // to -1 in the log instead of failing the compile, and the build cannot break over it.
+    private object _batches;
+    private object _setPass;
+    private object _triangles;
+    private object _textureMemory;
+    private object _gcAlloc;
+    private System.Type _recorderType;
     private bool _perfStarted;
     private bool _perfUnavailable;
     private float _tripleTapAt = -1f;
@@ -2125,16 +2128,54 @@ public class ChickenwarDiagnostics : MonoBehaviour
         _perfStarted = true;
         try
         {
-            _batches = UnityEngine.Profiling.ProfilerRecorder.StartNew(
-                UnityEngine.Profiling.ProfilerCategory.Render, "Batches");
-            _setPass = UnityEngine.Profiling.ProfilerRecorder.StartNew(
-                UnityEngine.Profiling.ProfilerCategory.Render, "SetPass Calls");
-            _triangles = UnityEngine.Profiling.ProfilerRecorder.StartNew(
-                UnityEngine.Profiling.ProfilerCategory.Render, "Triangles");
-            _textureMemory = UnityEngine.Profiling.ProfilerRecorder.StartNew(
-                UnityEngine.Profiling.ProfilerCategory.Memory, "Texture Memory");
-            _gcAlloc = UnityEngine.Profiling.ProfilerRecorder.StartNew(
-                UnityEngine.Profiling.ProfilerCategory.Memory, "GC Allocated In Frame");
+            _recorderType = System.Type.GetType("Unity.Profiling.ProfilerRecorder, Unity.Profiling.CoreModule")
+                ?? System.Type.GetType("Unity.Profiling.ProfilerRecorder");
+            System.Type categoryType = System.Type.GetType("Unity.Profiling.ProfilerCategory, Unity.Profiling.CoreModule")
+                ?? System.Type.GetType("Unity.Profiling.ProfilerCategory");
+
+            if (_recorderType == null || categoryType == null)
+            {
+                _perfUnavailable = true;
+                Append("perf: ProfilerRecorder type not present");
+                return;
+            }
+
+            System.Reflection.MethodInfo start = null;
+            System.Reflection.MethodInfo[] methods = _recorderType.GetMethods(
+                System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static);
+            for (int index = 0; index < methods.Length; index++)
+            {
+                System.Reflection.MethodInfo method = methods[index];
+                if (method.Name != "StartNew")
+                {
+                    continue;
+                }
+
+                System.Reflection.ParameterInfo[] parameters = method.GetParameters();
+                if (parameters.Length >= 2
+                    && parameters[0].ParameterType == categoryType
+                    && parameters[1].ParameterType == typeof(string))
+                {
+                    start = method;
+                    break;
+                }
+            }
+
+            if (start == null)
+            {
+                _perfUnavailable = true;
+                Append("perf: StartNew(category, name) not present");
+                return;
+            }
+
+            object render = Category(categoryType, "Render");
+            object memory = Category(categoryType, "Memory");
+
+            _batches = Start(start, render, "Batches");
+            _setPass = Start(start, render, "SetPass Calls");
+            _triangles = Start(start, render, "Triangles");
+            _textureMemory = Start(start, memory, "Texture Memory");
+            _gcAlloc = Start(start, memory, "GC Allocated In Frame");
         }
         catch (System.Exception exception)
         {
@@ -2143,9 +2184,56 @@ public class ChickenwarDiagnostics : MonoBehaviour
         }
     }
 
-    private static long Read(UnityEngine.Profiling.ProfilerRecorder recorder)
+    private static object Category(System.Type categoryType, string name)
     {
-        return recorder.Valid ? recorder.LastValue : -1L;
+        System.Reflection.PropertyInfo property = categoryType.GetProperty(name,
+            System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static);
+        return property != null ? property.GetValue(null) : null;
+    }
+
+    private static object Start(System.Reflection.MethodInfo start, object category, string name)
+    {
+        if (category == null)
+        {
+            return null;
+        }
+
+        System.Reflection.ParameterInfo[] parameters = start.GetParameters();
+        object[] arguments = new object[parameters.Length];
+        arguments[0] = category;
+        arguments[1] = name;
+        for (int index = 2; index < arguments.Length; index++)
+        {
+            arguments[index] = parameters[index].HasDefaultValue
+                ? parameters[index].DefaultValue
+                : System.Type.Missing;
+        }
+
+        return start.Invoke(null, arguments);
+    }
+
+    private long Read(object recorder)
+    {
+        if (recorder == null || _recorderType == null)
+        {
+            return -1L;
+        }
+
+        try
+        {
+            System.Reflection.PropertyInfo valid = _recorderType.GetProperty("Valid");
+            if (valid != null && !System.Convert.ToBoolean(valid.GetValue(recorder)))
+            {
+                return -1L;
+            }
+
+            System.Reflection.PropertyInfo last = _recorderType.GetProperty("LastValue");
+            return last != null ? System.Convert.ToInt64(last.GetValue(recorder)) : -1L;
+        }
+        catch (System.Exception)
+        {
+            return -1L;
+        }
     }
 
     private void SamplePerf()
