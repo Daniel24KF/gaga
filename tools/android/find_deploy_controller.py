@@ -88,6 +88,37 @@ def map_guid(project: str, guid: str) -> str | None:
     return None
 
 
+def scan_raw(project: str, limit: int) -> int:
+    """Byte-level catch-all: any file under the project containing the ASCII 'Preparing'.
+
+    The extension list was a guess - if the label lives in a localisation table with an
+    unfamiliar suffix, or inside a small binary, an extension filter misses it. Reading the
+    bytes cannot miss it, and the files are small enough for this to be cheap.
+    """
+    hits = 0
+    needle = b"Preparing"
+    for base, _, files in os.walk(project):
+        for name in files:
+            path = os.path.join(base, name)
+            try:
+                if os.path.getsize(path) > 24 * 1024 * 1024:
+                    continue
+                with open(path, "rb") as handle:
+                    blob = handle.read()
+            except OSError:
+                continue
+            if needle not in blob:
+                continue
+            print(f"RAW: {os.path.relpath(path, project)} ({len(blob)} bytes)")
+            index = blob.find(needle)
+            window = blob[max(0, index - 160):index + 160]
+            print("RAW: " + window.decode("utf-8", errors="replace").replace("\n", " ")[:320])
+            hits += 1
+            if hits >= limit:
+                return hits
+    return hits
+
+
 def scan_code(root: str, limit: int) -> int:
     shown = 0
     for base, _, files in os.walk(root):
@@ -127,6 +158,10 @@ def main(argv: list[str]) -> int:
 
     labels = scan_scenes(project, limit) if os.path.isdir(project) else 0
     print(f"SUMMARY: label_hits={labels}")
+
+    if labels == 0 and os.path.isdir(project):
+        raw = scan_raw(project, limit)
+        print(f"SUMMARY: raw_hits={raw}")
 
     if labels == 0:
         codes = scan_code(root, limit) if os.path.isdir(root) else 0
