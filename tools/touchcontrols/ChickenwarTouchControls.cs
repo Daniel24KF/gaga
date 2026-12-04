@@ -249,6 +249,7 @@ public class ChickenwarTouchControls : MonoBehaviour
         Application.targetFrameRate = 60;
         QualitySettings.vSyncCount = 0;
         Screen.sleepTimeout = SleepTimeout.NeverSleep;
+        EnableDynamicResolution();
         ApplyRenderScale();
         ApplyMipLimit();
         QualitySettings.shadows = _shadows ? ShadowQuality.All : ShadowQuality.Disable;
@@ -939,9 +940,32 @@ public class ChickenwarTouchControls : MonoBehaviour
     // is exactly what "ugly lighting on trees" looks like in practice. Skybox ambient plus
     // skybox reflections restore the depth the bake used to carry, at no per-frame cost - unlike
     // the ambient occlusion being suggested, which would add milliseconds and darken everything.
+    private void EnableDynamicResolution()
+    {
+        // ScalableBufferManager.ResizeBuffers is a polite no-op on a camera whose
+        // allowDynamicResolution is false. That flag defaults to false, so both the resolution
+        // menu and the auto-scaler would have reported success while changing nothing - the
+        // single most important line in this file, and it was missing.
+        try
+        {
+            Camera[] cameras = Camera.allCameras;
+            for (int index = 0; index < cameras.Length; index++)
+            {
+                if (cameras[index] != null)
+                {
+                    cameras[index].allowDynamicResolution = true;
+                }
+            }
+        }
+        catch (System.Exception)
+        {
+        }
+    }
+
     private void ApplySkyLighting()
     {
         _lightingScene = UnityEngine.SceneManagement.SceneManager.GetActiveScene().name;
+        EnableDynamicResolution();
         if (!_skyLight)
         {
             return;
@@ -1063,6 +1087,11 @@ public class ChickenwarTouchControls : MonoBehaviour
 
         AddHit("LIGHT", Circle(_stickCentre.x + stickRadius * 1.95f,
             _stickCentre.y - stickRadius * 1.15f, small * 0.82f));
+
+        // The settings panel used to be reachable only by holding two fingers in a corner for
+        // 1.2 seconds, which is not an interface, it is a rumour. One visible chip opens it.
+        Vector2 menu = ToGui(new Vector2(safe.xMin + unit * 0.075f, safe.yMax - unit * 0.075f));
+        AddHit("OPEN", Circle(menu.x, menu.y, small * 0.95f));
     }
 
     private static Vector2 ToGui(Vector2 screenPoint)
@@ -1712,6 +1741,9 @@ public class ChickenwarTouchControls : MonoBehaviour
             case "QHIGH":
                 ApplyPreset(2, true);
                 break;
+            case "OPEN":
+                _panelOpen = true;
+                break;
             case "CLOSE":
                 _panelOpen = false;
                 break;
@@ -1922,6 +1954,22 @@ public class ChickenwarTouchControls : MonoBehaviour
 
                 bool held = IsHeld(hit.Label);
                 DrawButton(hit, held, style);
+
+                if (hit.Label == "OPEN")
+                {
+                    // Three bars rather than a glyph: no font dependency, and it reads as a menu.
+                    float width = hit.Area.width * 0.42f;
+                    float thickness = Mathf.Max(2f, hit.Area.width * 0.075f);
+                    for (int bar = 0; bar < 3; bar++)
+                    {
+                        GUI.color = new Color(1f, 1f, 1f, 0.75f);
+                        GUI.DrawTexture(new Rect(hit.Area.center.x - width * 0.5f,
+                            hit.Area.center.y - thickness * 2f + bar * thickness * 2f,
+                            width, thickness), Texture2D.whiteTexture);
+                    }
+
+                    GUI.color = Color.white;
+                }
             }
 
             if (_showFps)

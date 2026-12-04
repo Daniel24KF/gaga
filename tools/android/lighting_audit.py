@@ -50,6 +50,8 @@ def main():
     lightmaps = 0
     lighting_data = 0
     scene_probes = 0
+    occlusion_data = 0
+    scene_occlusion = 0
     scene_lights = 0
     materials = 0
     shaders = 0
@@ -84,6 +86,9 @@ def main():
             if lower.endswith(".asset") and "lighting" in lower:
                 lighting_data += 1
 
+            if "occlusioncullingdata" in lower:
+                occlusion_data += 1
+
             if lower.endswith((".unity", ".prefab")):
                 try:
                     with open(path, "r", encoding="utf-8", errors="replace") as handle:
@@ -91,6 +96,8 @@ def main():
                 except OSError:
                     continue
                 scene_probes += text.count("ReflectionProbe:")
+                if "OcclusionCullingSettings" in text or "m_OcclusionBakeSettings" in text:
+                    scene_occlusion += 1
                 scene_lights += text.count("Light:")
                 continue
 
@@ -128,9 +135,11 @@ def main():
 
     broken_materials = sum(broken.values())
     print("light_audit: lightmaps=%d lightmapMB=%.1f lightingData=%d shaders=%d materials=%d "
-          "brokenShaderRefs=%d probes=%d lights=%d colourSpace=%s"
+          "brokenShaderRefs=%d probes=%d lights=%d occlusionData=%d scenesBakedForOcclusion=%d "
+          "colourSpace=%s"
           % (lightmaps, lightmap_bytes / 1048576.0, lighting_data, shaders, materials,
-             broken_materials, scene_probes, scene_lights, colour_space))
+             broken_materials, scene_probes, scene_lights, occlusion_data, scene_occlusion,
+             colour_space))
     if broken_examples:
         print("light_audit: unresolved shader in %s" % ", ".join(broken_examples))
     return 0

@@ -58,7 +58,7 @@ env:
   TEXTURE_PASS: "false"
   PNG_PASS: "false"
   TEXTURE_META_PASS: "true"
-  PIPELINE_REV: "mobile-v31"
+  PIPELINE_REV: "mobile-v32"
 
 jobs:
   apk:
