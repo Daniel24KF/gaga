@@ -57,7 +57,7 @@ env:
   # AssetRipper's assets untouched.
   TEXTURE_PASS: "false"
   PNG_PASS: "false"
-  PIPELINE_REV: "mobile-v22"
+  PIPELINE_REV: "mobile-v23"
 
 jobs:
   apk:
@@ -399,6 +399,10 @@ jobs:
           GATE2=$( (grep -m1 '^GATE: ' /tmp/diag/deploy_gate2.log || true) | cut -c1-300)
           NAVD2=$( (grep -m1 '^NAVMESH DATA' /tmp/diag/deploy_gate2.log || true) | cut -c1-300)
           echo "::notice title=Deploy label::${GATE2:-none} ${NAVD2}"
+          if command -v rclone >/dev/null 2>&1; then
+            rclone copy /tmp/diag/deploy_gate2.log \
+              "gdrive:chickenwar-logs/run-${{ github.run_number }}" --max-size 20M --retries 2 2>&1 | tail -3 || true
+          fi
           set -e
 
       - name: Trace the deploy label to its owner (M3)
@@ -416,6 +420,13 @@ jobs:
               print(f"::notice title=Deploy trace {index // chunk + 1}::{piece}")
           CHUNKS
           cat /tmp/diag/trace_cmds.txt
+          # Run 47220872619's runner died during the build, so every later step - including
+          # the one that uploads diagnostics - never ran and the trace was lost. Anything we
+          # learn early is pushed to Drive the moment it exists, not at the end of the job.
+          if command -v rclone >/dev/null 2>&1; then
+            rclone copy /tmp/diag/deploy_controller.log \
+              "gdrive:chickenwar-logs/run-${{ github.run_number }}" --max-size 20M --retries 2 2>&1 | tail -3 || true
+          fi
           set -e
 
       - name: Install Unity and Android support
