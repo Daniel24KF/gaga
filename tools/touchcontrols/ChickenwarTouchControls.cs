@@ -156,6 +156,10 @@ public class ChickenwarTouchControls : MonoBehaviour
     private System.Type _desktopDisplayType;
     private bool _desktopDisplaySearched;
     private float _desktopDisplayScanAt;
+    private readonly List<Behaviour> _disabledPostLayers = new List<Behaviour>();
+    private System.Type _postLayerType;
+    private bool _postLayerSearched;
+    private float _battlePerformanceScanAt;
     private bool _skyLight = true;
     private bool _warmShaders;
     private string _lightingScene;
@@ -407,6 +411,59 @@ public class ChickenwarTouchControls : MonoBehaviour
         _disabledDesktopDisplays.Clear();
     }
 
+    // Device run 55 named missing post-processing passes and showed shadows=All
+    // despite the low/shadows-off choice. Try bypassing the legacy post-processing
+    // layer in battle and reapply only the player's chosen shadow/low-LOD settings.
+    // This sacrifices bloom, AA and grading and may change appearance; it does not
+    // identify or fix the separate unknown Graphics.Blit caller.
+    private void UpdateBattlePerformance()
+    {
+        if (Application.platform != RuntimePlatform.Android || Time.unscaledTime < _battlePerformanceScanAt)
+            return;
+        _battlePerformanceScanAt = Time.unscaledTime + 2f;
+        try
+        {
+            string scene = SceneManager.GetActiveScene().name;
+            if (string.IsNullOrEmpty(scene) || scene.IndexOf("MainMenu", System.StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                foreach (Behaviour layer in _disabledPostLayers)
+                    if (layer != null) layer.enabled = true;
+                _disabledPostLayers.Clear();
+                return;
+            }
+            QualitySettings.shadows = _shadows ? ShadowQuality.All : ShadowQuality.Disable;
+            if (_preset == 0)
+            {
+                QualitySettings.lodBias = Mathf.Min(QualitySettings.lodBias, 0.55f);
+                QualitySettings.pixelLightCount = Mathf.Min(QualitySettings.pixelLightCount, 1);
+            }
+            if (!_postLayerSearched)
+            {
+                _postLayerSearched = true;
+                foreach (System.Reflection.Assembly assembly in System.AppDomain.CurrentDomain.GetAssemblies())
+                {
+                    _postLayerType = assembly.GetType("UnityEngine.Rendering.PostProcessing.PostProcessLayer", false);
+                    if (_postLayerType != null) break;
+                }
+                if (_postLayerType == null) Debug.Log("CHICKENWAR: post-processing layer type not found; no bypass applied");
+            }
+            if (_postLayerType == null) return;
+            foreach (Object component in Object.FindObjectsOfType(_postLayerType))
+            {
+                Behaviour layer = component as Behaviour;
+                if (layer == null || !layer.enabled) continue;
+                layer.enabled = false;
+                if (!_disabledPostLayers.Contains(layer)) _disabledPostLayers.Add(layer);
+                Debug.Log("CHICKENWAR: suspended post-processing layer during battle (experimental)");
+            }
+        }
+        catch (System.Exception exception)
+        {
+            Debug.LogWarning("CHICKENWAR battle performance workaround unavailable: " + exception.Message);
+            _battlePerformanceScanAt = Time.unscaledTime + 30f;
+        }
+    }
+
     private void Update()
     {
         if (_dormant)
@@ -417,6 +474,7 @@ public class ChickenwarTouchControls : MonoBehaviour
         try
         {
             UpdateDesktopDisplayWorkaround();
+            UpdateBattlePerformance();
             Pump();
             AutoScale();
             if (_lightingScene != UnityEngine.SceneManagement.SceneManager.GetActiveScene().name)
