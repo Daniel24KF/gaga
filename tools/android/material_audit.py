@@ -5,11 +5,14 @@ On the device these show up as blinding white shapes: a material whose texture G
 resolves to nothing renders white, and the sniper scope, the window frame and the
 foliage cards all showed exactly that. This tool resolves every GUID a material
 references against the .meta files that exist, reports the count, and can write a
-transparent placeholder at the missing GUID so the shape stops shouting.
+placeholder at the missing GUID so the shape stops shouting.
 
-Placeholders are 4x4 fully transparent PNGs with a hand-written .meta carrying the
-missing GUID, so Unity imports them and the reference resolves. Nothing else in the
-project is touched.
+Placeholders are 4x4 OPAQUE WHITE PNGs with a hand-written .meta carrying the missing
+GUID, so Unity imports them and the reference resolves. Nothing else in the project is
+touched. They must be opaque: the first attempt wrote fully transparent pixels with
+`alphaTestReferenceValue: 0.5`, so any surface using that material was alpha-test
+*clipped away* rather than drawn, which is the suspected cause of a walkable mask going
+away. Opaque white resolves the reference without discarding the geometry.
 """
 import argparse
 import os
@@ -32,7 +35,7 @@ TextureImporter:
   isReadable: 0
   sRGBTexture: 1
   alphaTestReferenceValue: 0.5
-  alphaIsTransparency: 1
+  alphaIsTransparency: 0
   textureType: 0
   textureShape: 1
   maxTextureSize: 4
@@ -49,10 +52,10 @@ TextureImporter:
 """
 
 
-def transparent_png(path):
-    """4x4 RGBA PNG, all zero, written without depending on Pillow."""
+def placeholder_png(path):
+    """4x4 opaque white RGBA PNG, written without depending on Pillow."""
     width = height = 4
-    raw = b"".join(b"\x00" + b"\x00" * (width * 4) for _ in range(height))
+    raw = b"".join(b"\x00" + b"\xff" * (width * 4) for _ in range(height))
 
     def chunk(tag, data):
         body = tag + data
@@ -67,7 +70,7 @@ def transparent_png(path):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("assets")
-    parser.add_argument("--fill", action="store_true", help="write transparent placeholders")
+    parser.add_argument("--fill", action="store_true", help="write opaque white placeholders")
     parser.add_argument("--top", type=int, default=10)
     args = parser.parse_args()
 
@@ -118,7 +121,7 @@ def main():
         for guid, users in missing.items():
             base = os.path.join(out, "missing_" + guid[:12])
             if not os.path.exists(base + ".png"):
-                transparent_png(base + ".png")
+                placeholder_png(base + ".png")
                 with open(base + ".png.meta", "w", encoding="utf-8") as handle:
                     handle.write(META_TEMPLATE.format(guid=guid))
             filled += 1
