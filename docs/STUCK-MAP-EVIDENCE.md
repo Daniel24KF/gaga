@@ -38,15 +38,20 @@ whose navmesh resolves, the hang is a navigation build that waits for a graph th
 there. This is an **inference**, not a measurement — it is the reason the next asset-
 changing experiment should be `NAVMESH_FILL=true` **alone**, and only after a baseline build.
 
-Still unknown, because nobody has produced the file yet: which of the two failure modes the
-three maps are in. `chickenwar-heartbeat.txt` answers it without a build, on the current APK.
+## Answering the question on the APK you already have
 
-## How to read the evidence on the phone
+The run-50 APK does **not** contain the watchdog, so `chickenwar-heartbeat.txt` will not
+appear on it. It can still answer the question, from `chickenwar-diag.txt`:
 
-`Android/data/com.daniel24kf.chickenwar/files/`:
+1. reproduce a map that hangs;
+2. copy `Android/data/com.daniel24kf.chickenwar/files/chickenwar-diag.txt` off the phone;
+3. read the `perf:` lines. If they run right up to the moment of the stall, the main thread
+   was alive — the game is looping or waiting. If they stop well before it, the main thread
+   was blocked — a freeze.
 
-* `chickenwar-diag.txt` — existing log ring buffer
-* `chickenwar-heartbeat.txt` — new: one line per 2 s, plus `PROBE` blocks
+`chickenwar-heartbeat.txt` (one line per 2 s plus `PROBE` blocks) only exists in a build
+that includes the watchdog, and it makes that reading unambiguous and automatic — including
+when the main thread is so blocked that `Update()` can no longer flush anything.
 
 Android 11+ hides `Android/data` from ordinary file managers: use Shizuku, CX File Explorer
 or Material Files. Three-finger tap shows the last lines on screen instead.
