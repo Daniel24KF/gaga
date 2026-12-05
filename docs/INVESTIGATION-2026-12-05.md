@@ -46,6 +46,22 @@ The investigation's initial generic audit counted the Unity built-in sentinel
 shader; the audit was corrected to exclude the sentinel, matching the existing scene
 audit. Other GUID-resolution results are textual and do not prove asset type.
 
+## Prepared scope experiment (not enabled)
+
+The separately decompiled `BodycamPrototype/BCOpticSight.cs` has a `ScopeCamera`,
+creates a square `RenderTexture`, and passes that texture to a lens
+`MaterialPropertyBlock.SetTexture` wrapper. The property name in the decompiled call is
+obfuscated; it has **not** been proven to be `_OpticTex`. The exported scope shader
+itself declares `_OpticTex` and `_OpticActive`.
+
+`tools/android/shaders/PhysicalScopeGlassCandidate.shader` is an experimental shader
+that samples `_OpticTex` and adds a provisional reticle. Its UV orientation, reticle
+placement, inactive appearance and property binding are assumptions; it is neither the
+original shader nor a verified fix. `replace_scope_shader.py` defaults to dry-run and
+refuses to modify a non-dummy or ambiguous shader; the tests verify that the `.meta`
+file is not changed. The candidate is **not wired into any build** and has not been
+compiled with Unity or tested on a device.
+
 ## Invalid blit calls
 
 Decompiled `BCOptics.cs` and `BCCombatFeedback.cs` both contain wrappers that call
