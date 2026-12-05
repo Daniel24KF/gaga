@@ -1,0 +1,41 @@
+name: Scope shader syntax check
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/scope-shader-check.yml'
+      - 'tools/android/shaders/PhysicalScopeGlassCandidate.shader'
+      - 'tools/android/extract_shader_hlsl.py'
+      - 'tools/android/test_extract_shader_hlsl.py'
+concurrency:
+  group: scope-shader-check-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  shader:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test shader extraction
+        run: python3 -m unittest discover -s tools/android -p 'test_extract_shader_hlsl.py' -v
+      - name: Install standalone HLSL compiler
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y glslang-tools
+          glslangValidator --version
+      - name: Compile candidate HLSL entry points
+        run: |
+          set -o pipefail
+          python3 tools/android/extract_shader_hlsl.py tools/android/shaders/PhysicalScopeGlassCandidate.shader /tmp/scope.hlsl
+          for stage in vert frag; do
+            echo "Compiling $stage with standalone glslang HLSL-to-SPIR-V"
+            if glslangValidator -D -V -S "$stage" -e "$stage" --auto-map-bindings --auto-map-locations -o "/tmp/scope-$stage.spv" /tmp/scope.hlsl > "/tmp/scope-$stage.log" 2>&1; then
+              cat "/tmp/scope-$stage.log"
+              echo "::notice title=Scope shader syntax::$stage compiled with standalone glslang (not Unity or a device test)"
+            else
+              cat "/tmp/scope-$stage.log"
+              message=$(head -n 8 "/tmp/scope-$stage.log" | tr '\n' ' ' | cut -c1-900)
+              echo "::error title=Scope shader syntax::$message"
+              exit 1
+            fi
+          done
