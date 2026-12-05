@@ -156,6 +156,7 @@ public class ChickenwarTouchControls : MonoBehaviour
     private System.Type _desktopDisplayType;
     private bool _desktopDisplaySearched;
     private float _desktopDisplayScanAt;
+    private float _shadowCheckAt;
     private bool _skyLight = true;
     private bool _warmShaders;
     private string _lightingScene;
@@ -417,6 +418,22 @@ public class ChickenwarTouchControls : MonoBehaviour
         try
         {
             UpdateDesktopDisplayWorkaround();
+            // Run 55 reported shadows=All despite the selected off default. Reapply
+            // only this preference in battle; leave post-processing and LOD untouched.
+            if (Application.platform == RuntimePlatform.Android && Time.unscaledTime >= _shadowCheckAt)
+            {
+                _shadowCheckAt = Time.unscaledTime + 2f;
+                string scene = SceneManager.GetActiveScene().name;
+                if (!string.IsNullOrEmpty(scene) && scene.IndexOf("MainMenu", System.StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    ShadowQuality requested = _shadows ? ShadowQuality.All : ShadowQuality.Disable;
+                    if (QualitySettings.shadows != requested)
+                    {
+                        Debug.Log("CHICKENWAR: reapplying battle shadow preference " + requested + " (was " + QualitySettings.shadows + ")");
+                        QualitySettings.shadows = requested;
+                    }
+                }
+            }
             Pump();
             AutoScale();
             if (_lightingScene != UnityEngine.SceneManagement.SceneManager.GetActiveScene().name)
