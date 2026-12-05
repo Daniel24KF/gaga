@@ -22,6 +22,8 @@ import struct
 import sys
 
 GUID = re.compile(r"guid:\s*([0-9a-fA-F]{32})", re.IGNORECASE)
+SHADER = re.compile(r"m_Shader:\s*\{[^}]*guid:\s*([0-9a-fA-F]{32})", re.IGNORECASE)
+PROPERTY = re.compile(r"(?<!\w)name:\s*(\S+)")
 
 META_TEMPLATE = """fileFormatVersion: 2
 guid: {guid}
@@ -96,6 +98,11 @@ def main():
     materials = 0
     resolved = 0
     missing = {}
+    # What each missing GUID is actually bound to. Without this, "distinct_missing=1 users=1515"
+    # cannot be acted on: one GUID shared by 1515 materials could be a shared atlas, a mask, or
+    # a single broken reference, and each needs a different answer.
+    properties = {}
+    shaders = {}
     for root, _dirs, files in os.walk(assets):
         for name in files:
             if not name.endswith(".mat"):
@@ -107,12 +114,24 @@ def main():
                     text = handle.read()
             except OSError:
                 continue
-            for value in GUID.findall(text):
-                value = value.lower()
-                if value in known:
-                    resolved += 1
+            relative = os.path.relpath(path, assets)
+            shader = SHADER.search(text)
+            current = "?"
+            for line in text.splitlines():
+                if SHADER.search(line):
                     continue
-                missing.setdefault(value, []).append(os.path.relpath(path, assets))
+                prop = PROPERTY.search(line)
+                if prop:
+                    current = prop.group(1)
+                for value in GUID.findall(line):
+                    value = value.lower()
+                    if value in known:
+                        resolved += 1
+                        continue
+                    missing.setdefault(value, []).append(relative)
+                    properties.setdefault(value, set()).add(current)
+                    if shader:
+                        shaders.setdefault(value, set()).add(shader.group(1).lower())
 
     filled = 0
     if args.fill and missing:
@@ -129,7 +148,16 @@ def main():
     print("material_audit: materials=%d refs_resolved=%d distinct_missing=%d users=%d filled=%d"
           % (materials, resolved, len(missing), sum(len(v) for v in missing.values()), filled))
     for guid, users in list(missing.items())[: args.top]:
-        print("material_audit: missing %s in %s" % (guid[:12], ", ".join(sorted(set(users))[:3])))
+        unique = sorted(set(users))
+        print("material_audit: missing %s in %s" % (guid[:12], ", ".join(unique[:3])))
+        # The full GUID is what has to be searched for in the original archive; the property
+        # says whether a white fill can even be right (an alpha-clipped card is not white).
+        print("material_audit: missing %s property=%s shader=%s users=%d example=%s"
+              % (guid,
+                 ",".join(sorted(properties.get(guid, set()))[:6]),
+                 ",".join(sorted(shaders.get(guid, set()))[:3]) or "?",
+                 len(unique),
+                 unique[0] if unique else "?"))
     return 0
 
 
