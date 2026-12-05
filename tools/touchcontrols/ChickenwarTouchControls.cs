@@ -2449,6 +2449,9 @@ public class ChickenwarDiagnostics : MonoBehaviour
 
     private int _exceptions;
     private string _lastException = string.Empty;
+    private int _invalidBlitCount;
+    private float _invalidBlitNextReport;
+    private bool _invalidBlitStackRecorded;
     private string _scene = string.Empty;
     private float _flushAt;
     private float _probeAt;
@@ -2516,6 +2519,25 @@ public class ChickenwarDiagnostics : MonoBehaviour
         {
             _exceptions++;
             _lastException = message;
+        }
+
+        // A bad blit can log every frame and evict the useful loading history from the
+        // bounded diagnostic buffer. Keep a count and sample it; this only affects our
+        // copy of the log, not the engine error or its underlying cause.
+        if (type == LogType.Error && message.StartsWith("Invalid pass number") && message.Contains("Graphics.Blit"))
+        {
+            _invalidBlitCount++;
+            if (!_invalidBlitStackRecorded && !string.IsNullOrEmpty(stack))
+            {
+                Append("DIAG: first invalid blit stack: " + (stack.Length > 1200 ? stack.Substring(0, 1200) : stack));
+                _invalidBlitStackRecorded = true;
+            }
+            if (_invalidBlitCount == 1 || Time.realtimeSinceStartup >= _invalidBlitNextReport)
+            {
+                _invalidBlitNextReport = Time.realtimeSinceStartup + 5f;
+                Append("[" + type + "] " + message + " (total invalid blits=" + _invalidBlitCount + ")");
+            }
+            return;
         }
 
         Append("[" + type + "] " + message);

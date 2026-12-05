@@ -85,3 +85,9 @@ Run 51 was cancelled as requested. No new APK or asset-changing pass was started
 The prior deployable APK remains the fallback. A safe next experiment requires the
 previously requested fingerprinted baseline or stuck-map evidence before a content
 pass; any replacement shader must first be compiled and its behaviour validated.
+
+## Build 53 device feedback
+
+The owner reports the scope is visible and truevillage opens on their phone, while other maps still get stuck loading. This is a positive device result for that tested scope and map, not proof that all scopes, maps, reticles or aiming behaviour work. Their truevillage diagnostic records 20–30 FPS in several samples and drops as low as 3–6 FPS. It repeatedly reports an invalid Graphics.Blit pass 1 for an unknown material and a BCDisplaySettings Update exception for unsupported desktop display APIs. The log was captured in truevillage, not during a stuck-map load; it does not identify the blocked stage or establish what causes the FPS drops. The prior 1515-reference material audit printed only the first 12 GUID characters; do not conclude the reported GUID was a missing texture. A known Unity built-in GUID shares that prefix.
+
+A local follow-up changes only our diagnostics' copy of repeated invalid-blit errors: it counts them, samples them every five seconds, and retains a supplied first stack if one exists. It neither repairs the rendering call nor guarantees Unity supplies a stack. Unity/player compilation and device behaviour remain untested.
