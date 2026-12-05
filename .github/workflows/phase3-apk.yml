@@ -58,7 +58,9 @@ env:
   TEXTURE_PASS: "false"
   PNG_PASS: "false"
   TEXTURE_META_PASS: "false"
-  PIPELINE_REV: "android-display-workaround-v1"
+  # Baseline gate: all asset passes are off; fail if the audited tree changes.
+  FINGERPRINT_REQUIRE_UNCHANGED: "true"
+  PIPELINE_REV: "baseline-fingerprint-v1"
 
 jobs:
   apk:
@@ -810,6 +812,34 @@ jobs:
           echo "--- end inventory ---"
           set -e
 
+      - name: Inspect scope candidates and decompiled blit calls (read-only)
+        if: env.DRY_RUN != 'true'
+        run: |
+          mkdir -p /tmp/diag
+          if python3 tools/android/render_evidence.py "$PROJECT_PATH/Assets" "$RUNNER_TEMP/cw_decompiled" > /tmp/diag/render-evidence.log 2>&1; then
+            cat /tmp/diag/render-evidence.log
+            python3 - <<'PY'
+          from pathlib import Path
+          for line in Path('/tmp/diag/render-evidence.log').read_text(encoding='utf-8').splitlines():
+              if line.startswith(('render_evidence:', 'load_evidence:', 'scope_candidate:', 'blit_candidate:', 'load_candidate:')):
+                  text = line[:900].replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+                  print('::notice title=Render evidence::' + text)
+          PY
+            if ! rclone copy /tmp/diag/render-evidence.log "gdrive:chickenwar-logs/run-${{ github.run_number }}" --retries 2; then
+              echo "::warning title=Render evidence::Drive log copy failed; annotations and artifact remain available"
+            fi
+          else
+            cat /tmp/diag/render-evidence.log
+            echo "::warning title=Render evidence::Audit failed; see diagnostics artifact"
+          fi
+
+      - name: Fingerprint assets before passes
+        if: env.DRY_RUN != 'true'
+        run: |
+          set -o pipefail
+          python3 tools/android/payload_fingerprint.py "$PROJECT_PATH/Assets" --stage before --output /tmp/diag/payload-before.json | tee /tmp/diag/payload-before.log
+          sed 's/^/::notice title=Payload fingerprint::/' /tmp/diag/payload-before.log
+
       - name: Cap imported texture size (metadata only, no pixel data)
         if: env.DRY_RUN != 'true' && env.TEXTURE_META_PASS != 'false'
         run: |
@@ -918,6 +948,22 @@ jobs:
             echo "::warning title=png_shrink::exited rc=$rc (continuing with the original PNGs)"
           else
             echo "::notice title=PNG payload::$(grep -m1 '^png_shrink: scanned=' /tmp/diag/png_shrink.log | cut -c1-400)"
+          fi
+
+      - name: Fingerprint assets after passes
+        if: env.DRY_RUN != 'true'
+        run: |
+          set -o pipefail
+          required=()
+          if [ "$FINGERPRINT_REQUIRE_UNCHANGED" = "true" ]; then required=(--require-unchanged); fi
+          set +e
+          python3 tools/android/payload_fingerprint.py "$PROJECT_PATH/Assets" --stage after --output /tmp/diag/payload-after.json --compare /tmp/diag/payload-before.json "${required[@]}" | tee /tmp/diag/payload-after.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          sed 's/^/::notice title=Payload fingerprint::/' /tmp/diag/payload-after.log
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Payload fingerprint::Hash failed or the baseline asset tree changed"
+            exit "$rc"
           fi
 
       - name: Build Android APK on host
@@ -1134,6 +1180,7 @@ jobs:
           path: |
             /tmp/assetripper.log
             /tmp/unity-build.log
+            /tmp/diag/render-evidence.log
             ${{ env.PROJECT_PATH }}/Logs/**
           retention-days: 7
           if-no-files-found: ignore

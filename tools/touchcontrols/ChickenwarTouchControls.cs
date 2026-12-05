@@ -327,59 +327,6 @@ public class ChickenwarTouchControls : MonoBehaviour
         }
     }
 
-    // The device log identifies this exact desktop-only component as throwing from
-    // Update on Android. Disable only that type; do not suppress exceptions globally.
-    // This is an experiment: its other responsibilities and performance benefit have not
-    // been verified on device. Search periodically because scenes may instantiate it later.
-    private System.Type _desktopDisplayType;
-    private bool _desktopDisplayTypeSearched;
-    private float _desktopDisplayScanAt;
-
-    private void DisableDesktopDisplaySettings()
-    {
-        if (Application.platform != RuntimePlatform.Android || Time.unscaledTime < _desktopDisplayScanAt)
-        {
-            return;
-        }
-        _desktopDisplayScanAt = Time.unscaledTime + 2f;
-        try
-        {
-            if (!_desktopDisplayTypeSearched)
-            {
-                _desktopDisplayTypeSearched = true;
-                foreach (System.Reflection.Assembly assembly in System.AppDomain.CurrentDomain.GetAssemblies())
-                {
-                    _desktopDisplayType = assembly.GetType("BodycamPrototype.BCDisplaySettings", false);
-                    if (_desktopDisplayType != null) break;
-                }
-                if (_desktopDisplayType == null)
-                {
-                    Debug.LogWarning("CHICKENWAR display workaround: BCDisplaySettings type not found");
-                }
-            }
-            if (_desktopDisplayType == null) return;
-            Object[] components = Object.FindObjectsOfType(_desktopDisplayType);
-            foreach (Object component in components)
-            {
-                MonoBehaviour behaviour = component as MonoBehaviour;
-                if (behaviour == null || !behaviour.isActiveAndEnabled) continue;
-                System.Reflection.PropertyInfo enabled = typeof(MonoBehaviour).GetProperty("enabled");
-                if (enabled == null || !enabled.CanWrite)
-                {
-                    Debug.LogWarning("CHICKENWAR display workaround: enabled property unavailable");
-                    return;
-                }
-                enabled.SetValue(behaviour, false, null);
-                Debug.Log("CHICKENWAR display workaround: disabled BCDisplaySettings on Android");
-            }
-        }
-        catch (System.Exception exception)
-        {
-            Debug.LogWarning("CHICKENWAR display workaround failed: " + exception.Message);
-            _desktopDisplayScanAt = Time.unscaledTime + 30f;
-        }
-    }
-
     private void Update()
     {
         if (_dormant)
@@ -389,7 +336,6 @@ public class ChickenwarTouchControls : MonoBehaviour
 
         try
         {
-            DisableDesktopDisplaySettings();
             Pump();
             AutoScale();
             if (_lightingScene != UnityEngine.SceneManagement.SceneManager.GetActiveScene().name)
