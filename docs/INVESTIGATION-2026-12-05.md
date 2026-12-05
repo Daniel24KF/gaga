@@ -1,0 +1,69 @@
+# Android render and map investigation, 2026-12-05
+
+## Method and limitations
+
+Two read-only GitHub Actions investigations reconstructed the original archive without
+Unity or an APK build: [investigation 1](https://github.com/Daniel24KF/gaga/actions/runs/47481745285)
+and [investigation 2](https://github.com/Daniel24KF/gaga/actions/runs/47482542098).
+The reports and selected source excerpts were also copied to Drive under
+`chickenwar-logs/investigation-1` and `chickenwar-logs/investigation-2`. These are
+static reconstruction observations, not measurements of the phone or proof of a fix.
+
+## Scope
+
+The exported `Shader/BodycamPrototype_Physical Scope Glass.shader` contains:
+
+```hlsl
+//DummyShaderTextExporter
+...
+float4 frag(Vertex_Stage_Output input) : SV_TARGET
+{
+    return float4(1.0, 1.0, 1.0, 1.0); // RGBA
+}
+```
+
+The same file declares `_OpticTex` ("Magnified scene") and `_OpticActive` ("Live
+image while aiming"), but its fragment function doesn't use them. The first report
+contains this literal line:
+
+```
+material: path=Material/ScopeGlass.mat name=ScopeGlass shader=64238c6ff0314b34c8cb2528505acafa shader_meta=Shader/BodycamPrototype_Physical Scope Glass.shader.meta unresolved_guids=none
+```
+
+`M4A1ScopeGlass`, `M4ACOGDefaultScopeGlass` and `M4TacticalScopeGlass` also resolve
+to that shader in the report. The second export's GUIDs differed; identify a target
+by the shader's exact name/path and verified content rather than assuming a fixed GUID.
+
+**Inference:** a lens using this exported shader will render solid white. The report
+alone doesn't prove which material appears in the device screenshot or that replacing
+this shader restores the original scope: the render texture, UV mapping, reticle, and
+other shaders still need investigation and device validation. This is more specific
+than the earlier claim that the missing texture GUID caused the scope; that claim was
+not established for these scope materials.
+
+The investigation's initial generic audit counted the Unity built-in sentinel
+`0000000000000000f000000000000000` as unresolved. It is not evidence of a missing
+shader; the audit was corrected to exclude the sentinel, matching the existing scene
+audit. Other GUID-resolution results are textual and do not prove asset type.
+
+## Invalid blit calls
+
+Decompiled `BCOptics.cs` and `BCCombatFeedback.cs` both contain wrappers that call
+`Graphics.Blit(P_0, P_1, P_2, P_3)`. Both are candidates for the log's invalid pass;
+the error does not identify which wrapper or shader was used. No causal attribution
+or performance gain is established.
+
+## Maps
+
+Decompiled `BCTacticalWorld.cs` contains `NavMeshBuilder.CollectSources`,
+`NavMeshBuilder.UpdateNavMeshDataAsync`, `NavMesh.AddNavMeshData`, and
+`NavMesh.CalculateTriangulation`. This verifies runtime navmesh-related code exists;
+it does **not** prove it is the wait behind a particular stuck map. Copying another
+map's NavMeshData is not justified by these static references alone.
+
+## State
+
+Run 51 was cancelled as requested. No new APK or asset-changing pass was started.
+The prior deployable APK remains the fallback. A safe next experiment requires the
+previously requested fingerprinted baseline or stuck-map evidence before a content
+pass; any replacement shader must first be compiled and its behaviour validated.

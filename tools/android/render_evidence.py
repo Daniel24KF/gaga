@@ -11,6 +11,9 @@ from pathlib import Path
 import re
 
 GUID = re.compile(r'guid:\s*([0-9a-fA-F]{32})')
+# The existing scene_refs_audit recognises this as Unity's built-in reference sentinel;
+# a missing .meta for it is not evidence that a shader asset is absent.
+BUILTIN_GUIDS = {'0000000000000000f000000000000000'}
 SHADER = re.compile(r'^\s*m_Shader:\s*\{[^\n]*guid:\s*([0-9a-fA-F]{32})', re.MULTILINE)
 NAME = re.compile(r'^\s*m_Name:\s*(.*)$', re.MULTILINE)
 BLIT = re.compile(r'\b(?:UnityEngine\.)?Graphics\s*\.\s*Blit\s*\(')
@@ -19,7 +22,7 @@ SCOPE = re.compile(r'scope|optic|lens|reticle|crosshair', re.IGNORECASE)
 # not covered, and a match alone does not imply it is involved in a stuck map.
 LOAD_PATTERNS = {
     'scene_async': re.compile(r'\b(?:LoadSceneAsync|UnloadSceneAsync)\s*\('),
-    'navmesh': re.compile(r'\b(?:NavMesh|NavMeshData|NavMeshSurface|BuildNavMesh)\b'),
+    'navmesh': re.compile(r'\b(?:NavMesh|NavMeshBuilder|NavMeshData|NavMeshSurface|BuildNavMesh)\b'),
     'wait': re.compile(r'\b(?:WaitUntil|WaitWhile)\s*\('),
     'network': re.compile(r'\b(?:UnityWebRequest|NetworkManager)\b'),
 }
@@ -76,7 +79,7 @@ def audit(assets, code, limit, source_output=None):
     for path, label, shader, refs in materials:
         if shader:
             shader_counts[shader] += 1
-        unresolved = [g for g in refs if g not in metas]
+        unresolved = [g for g in refs if g not in metas and g not in BUILTIN_GUIDS]
         print('material: path=%s name=%s shader=%s shader_meta=%s unresolved_guids=%s' %
               (path, label, shader or 'not-parsed', '|'.join(metas.get(shader, [])) if shader else 'not-parsed', '|'.join(unresolved) or 'none'))
     for guid, count in shader_counts.most_common():
@@ -102,7 +105,7 @@ def audit(assets, code, limit, source_output=None):
                         out.write('%d: %s\n' % (index + 1, lines[index][:1000]))
     print('annotation_candidates:')
     for path, label, shader, refs in materials[:limit]:
-        print('scope_candidate: %s shader=%s unresolved=%s' % (path, shader or 'not-parsed', '|'.join(g for g in refs if g not in metas) or 'none'))
+        print('scope_candidate: %s shader=%s unresolved=%s' % (path, shader or 'not-parsed', '|'.join(g for g in refs if g not in metas and g not in BUILTIN_GUIDS) or 'none'))
     for path, number, line in calls[:limit]:
         print('blit_candidate: %s:%d %s' % (path, number, line[:250]))
     for category, rows in load_calls.items():
