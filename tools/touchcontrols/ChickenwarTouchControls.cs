@@ -149,6 +149,8 @@ public class ChickenwarTouchControls : MonoBehaviour
     private float _scaleCeiling = 0.85f;
     private int _mipLimit;
     private int _resTarget;
+    private int _nativeScreenWidth;
+    private int _nativeScreenHeight;
     private bool _shadows = true;
     private bool _skyLight = true;
     private bool _warmShaders;
@@ -260,6 +262,19 @@ public class ChickenwarTouchControls : MonoBehaviour
         ForceLandscape();
         EnterImmersive();
 
+        if (Application.platform == RuntimePlatform.Android)
+        {
+            // Remember the unscaled screen dimensions before requesting a new backbuffer.
+            _nativeScreenWidth = Mathf.Max(Screen.width, Screen.height);
+            _nativeScreenHeight = Mathf.Min(Screen.width, Screen.height);
+            // New preference, so upgrades start at 720p but the player can restore native.
+            int target = PlayerPrefs.GetInt("cw_android_output_height", 720);
+            _resTarget = target;
+            _renderScale = 1f;
+            _scaleCeiling = 1f;
+            ApplyRenderScale();
+            ApplyAndroidOutputResolution(target);
+        }
         ApplyPreset(_preset, false);
     }
 
@@ -867,11 +882,44 @@ public class ChickenwarTouchControls : MonoBehaviour
         }
     }
 
-    // 480p / 540p / 720p / native. The chosen height becomes a scale factor against the real
-    // screen height, so the same button means the same picture on any phone; 0 means native.
+    // The Android backbuffer request is separate from Unity dynamic-resolution scaling.
+    // It is an experiment; the device may reject or override it, so diagnostics must check
+    // Screen.width/height and the player can restore native with the NAT button.
+    private void ApplyAndroidOutputResolution(int height)
+    {
+        if (Application.platform != RuntimePlatform.Android || _nativeScreenHeight < 1 || _nativeScreenWidth < 1)
+            return;
+        try
+        {
+            int targetHeight = height <= 0 ? _nativeScreenHeight : Mathf.Min(height, _nativeScreenHeight);
+            int targetWidth = Mathf.Max(1, Mathf.RoundToInt(_nativeScreenWidth * (targetHeight / (float)_nativeScreenHeight)));
+            Screen.SetResolution(targetWidth, targetHeight, FullScreenMode.FullScreenWindow, Screen.currentResolution.refreshRateRatio);
+            Log("perf: requested Android output=" + targetWidth + "x" + targetHeight + ", native=" + _nativeScreenWidth + "x" + _nativeScreenHeight);
+        }
+        catch (System.Exception exception)
+        {
+            Log("perf: Android output request failed: " + exception.Message);
+        }
+    }
+
+    // 480p / 540p / 720p / native; Android also requests the actual output dimensions.
     private void SetResolution(int height)
     {
         _resTarget = Mathf.Max(0, height);
+        if (Application.platform == RuntimePlatform.Android)
+        {
+            PlayerPrefs.SetInt("cw_android_output_height", _resTarget);
+            ApplyAndroidOutputResolution(_resTarget);
+            // Do not compound output resolution and the old resolution-derived scale.
+            _scaleCeiling = 1f;
+            _renderScale = 1f;
+            PlayerPrefs.SetInt(PrefResTarget, _resTarget);
+            PlayerPrefs.SetFloat(PrefScale, _renderScale);
+            PlayerPrefs.Save();
+            ApplyRenderScale();
+            Log("controls: Android output resolution -> " + ResolutionName());
+            return;
+        }
         float target = _resTarget <= 0
             ? 1f
             : Mathf.Clamp01(_resTarget / (float)Mathf.Max(1, Screen.height));
