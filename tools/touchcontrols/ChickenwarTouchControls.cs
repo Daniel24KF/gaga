@@ -418,8 +418,8 @@ public class ChickenwarTouchControls : MonoBehaviour
         try
         {
             UpdateDesktopDisplayWorkaround();
-            // Run 55 reported shadows=All despite the selected off default. Reapply
-            // only this preference in battle; leave post-processing and LOD untouched.
+            // Reapply selected shadow and Low quality limits if game code overwrites them.
+            // Do not disable post-processing; the run-56 bypass was reverted.
             if (Application.platform == RuntimePlatform.Android && Time.unscaledTime >= _shadowCheckAt)
             {
                 _shadowCheckAt = Time.unscaledTime + 2f;
@@ -431,6 +431,12 @@ public class ChickenwarTouchControls : MonoBehaviour
                     {
                         Debug.Log("CHICKENWAR: reapplying battle shadow preference " + requested + " (was " + QualitySettings.shadows + ")");
                         QualitySettings.shadows = requested;
+                    }
+                    if (_preset == 0 && (QualitySettings.lodBias > 0.55f || QualitySettings.pixelLightCount > 1))
+                    {
+                        Debug.Log("CHICKENWAR: reapplying Low LOD and pixel light limits (lod=" + QualitySettings.lodBias + ", lights=" + QualitySettings.pixelLightCount + ")");
+                        QualitySettings.lodBias = Mathf.Min(QualitySettings.lodBias, 0.55f);
+                        QualitySettings.pixelLightCount = Mathf.Min(QualitySettings.pixelLightCount, 1);
                     }
                 }
             }
@@ -1103,6 +1109,7 @@ public class ChickenwarTouchControls : MonoBehaviour
     private void TuneTerrains()
     {
         Terrain[] terrains = Object.FindObjectsOfType<Terrain>();
+        Log("perf: terrain tuning count=" + terrains.Length + " preset=" + _preset);
         for (int index = 0; index < terrains.Length; index++)
         {
             Terrain terrain = terrains[index];
@@ -1113,10 +1120,12 @@ public class ChickenwarTouchControls : MonoBehaviour
 
             if (_preset == 0)
             {
-                terrain.treeDistance = 120f;
-                terrain.treeBillboardDistance = 60f;
-                terrain.detailObjectDistance = 35f;
-                terrain.heightmapPixelError = 22f;
+                // Low: trade distant foliage density for fewer submitted objects.
+                // This affects Unity Terrain only, not arbitrary tree meshes or colliders.
+                terrain.treeDistance = 80f;
+                terrain.treeBillboardDistance = 45f;
+                terrain.detailObjectDistance = 18f;
+                terrain.heightmapPixelError = 30f;
             }
             else if (_preset == 1)
             {
