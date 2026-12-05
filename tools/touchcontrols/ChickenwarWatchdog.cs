@@ -1,4 +1,4 @@
-// CHICKENWAR stuck-map watchdog.
+// CHICKENWAR stuck-map watchdog and event recorder.
 //
 // WHY THIS EXISTS
 // ---------------
@@ -9,23 +9,20 @@
 //   * is the main thread still running frames (the game is looping or waiting), or
 //   * has the main thread stopped (a hard freeze)?
 //
-// ChickenwarDiagnostics can answer it only from Update(), which makes a stopped `perf:` line
-// ambiguous: either no main thread, or that component stopped running. It also only probes
-// after a three-finger tap, and a frozen main thread cannot be tapped.
+// Two things made that unanswerable from the device before:
 //
-// So this file keeps the two facts apart with no help from the phone:
+// 1. ChickenwarDiagnostics writes its `perf:` lines from Update(), so a stopped line means
+//    either "no main thread" or "that component stopped running". This file publishes the
+//    same counters from Update() into volatile fields and a BACKGROUND thread writes them
+//    every 2 s. The thread calls no Unity API (those are main-thread only), so it keeps
+//    writing when Update() cannot, and it states its own verdict.
 //
-//   * Update() publishes frame count / realtime / timeScale / scene / fps into volatile
-//     fields;
-//   * a BACKGROUND thread writes chickenwar-heartbeat.txt every 2 s from those fields only.
-//     It calls no Unity API, because those are main-thread only; it keeps writing when
-//     Update() cannot, which is exactly the freeze case;
-//   * repeated identical frame numbers while the wall clock advances produce
-//     "VERDICT: hard freeze"; advancing frames in an unchanged scene produce
-//     "VERDICT: main thread alive", which is the looping/waiting case;
-//   * after 25 s in one scene it scans the object graph on its own and writes what the
-//     deployment screen is made of, at most four times, so a stall is documented even if
-//     nobody is holding the phone.
+// 2. Its log buffer holds 400 lines and stores every repetition. The device log shows
+//    `Invalid pass number (1) for Graphics.Blit` at roughly two dozen lines a second, so
+//    those 400 lines covered about 15 seconds of one map and pushed out everything that
+//    would have explained a stall. This file must therefore not repeat itself: identical
+//    messages are counted and written once, then every 200th time, to
+//    chickenwar-events.txt, which keeps the whole session instead of the last few seconds.
 //
 // Runtime only: no asset, .meta or scene file is modified. That matters, because every
 // content pass is what caused the "Preparing routes..." deploy stall; this cannot.
@@ -47,16 +44,26 @@ public class ChickenwarWatchdog : MonoBehaviour
     private volatile int _milliseconds;
     private volatile float _timeScale = 1f;
     private volatile int _fps;
+    private volatile int _errors;
     private volatile string _scene = string.Empty;
     private volatile bool _stop;
 
-    private string _path;
+    private string _beatPath;
+    private string _eventPath;
     private System.Threading.Thread _thread;
     private float _sceneSince;
     private float _fpsAt;
     private int _fpsFrames;
     private int _probes;
     private float _probeAt;
+    private float _summaryAt;
+
+    // Collapses repeated log lines. Bounded, because a session can print unlimited distinct
+    // messages and a diagnostic must not become the leak it is meant to find.
+    private readonly Dictionary<string, int> _seen = new Dictionary<string, int>();
+    private int _events;
+    private int _exceptions;
+    private int _eventBytes;
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
     private static void Boot()
@@ -83,26 +90,32 @@ public class ChickenwarWatchdog : MonoBehaviour
     {
         try
         {
-            _path = System.IO.Path.Combine(Application.persistentDataPath, "chickenwar-heartbeat.txt");
+            string folder = Application.persistentDataPath;
+            _beatPath = System.IO.Path.Combine(folder, "chickenwar-heartbeat.txt");
+            _eventPath = System.IO.Path.Combine(folder, "chickenwar-events.txt");
             _scene = SceneManager.GetActiveScene().name;
             _sceneSince = Time.unscaledTime;
 
             try
             {
-                System.IO.File.WriteAllText(_path,
+                System.IO.File.WriteAllText(_beatPath,
                     "CHICKENWAR heartbeat, one line per 2 s.\n"
                     + "frame advancing + scene unchanged = the game is looping/waiting.\n"
                     + "frame frozen + wall clock advancing = the main thread is blocked.\n");
+                System.IO.File.WriteAllText(_eventPath,
+                    "CHICKENWAR events, whole session, repeats collapsed as [xN].\n");
             }
             catch
             {
-                // the append below reports the same problem if the folder is unwritable
+                // the appends below report the same problem if the folder is unwritable
             }
 
             _thread = new System.Threading.Thread(Beat);
             _thread.IsBackground = true;
             _thread.Name = "chickenwar-heartbeat";
             _thread.Start();
+
+            Application.logMessageReceived += OnLog;
         }
         catch (System.Exception exception)
         {
@@ -113,6 +126,13 @@ public class ChickenwarWatchdog : MonoBehaviour
     private void OnDestroy()
     {
         _stop = true;
+        try
+        {
+            Application.logMessageReceived -= OnLog;
+        }
+        catch
+        {
+        }
     }
 
     private void Update()
@@ -122,6 +142,7 @@ public class ChickenwarWatchdog : MonoBehaviour
             _frame = Time.frameCount;
             _milliseconds = Mathf.RoundToInt(Time.realtimeSinceStartup * 1000f);
             _timeScale = Time.timeScale;
+            _errors = _exceptions;
 
             _fpsFrames++;
             if (Time.unscaledTime >= _fpsAt)
@@ -137,7 +158,7 @@ public class ChickenwarWatchdog : MonoBehaviour
                 _scene = active;
                 _sceneSince = Time.unscaledTime;
                 _probes = 0;
-                Note("SCENE -> " + active);
+                Emit("SCENE -> " + active + "  (previous scene ran " + _sceneSince.ToString("0") + "s)");
             }
 
             // The deployment screen is the thing that never finishes, so a scene that has been
@@ -148,6 +169,12 @@ public class ChickenwarWatchdog : MonoBehaviour
                 _probes++;
                 _probeAt = Time.unscaledTime + 15f;
                 Probe(Time.unscaledTime - _sceneSince);
+            }
+
+            if (Time.unscaledTime > _summaryAt)
+            {
+                _summaryAt = Time.unscaledTime + 30f;
+                Summarise();
             }
         }
         catch
@@ -179,6 +206,7 @@ public class ChickenwarWatchdog : MonoBehaviour
                     + " rt=" + (_milliseconds / 1000f).ToString("0.0")
                     + " fps=" + _fps
                     + " timeScale=" + _timeScale.ToString("0.00")
+                    + " errors=" + _errors
                     + " scene=" + _scene;
 
                 if (frozen == 3)
@@ -190,15 +218,14 @@ public class ChickenwarWatchdog : MonoBehaviour
                     line += "  VERDICT: main thread alive in " + _scene + " for " + (alive * 2) + "s";
                 }
 
-                // Keep the file bounded: it is read by a person, not a parser, and a stuck
-                // session can run for a long time.
+                // Keep the file bounded: it is read by a person, not a parser.
                 if (written > 400000)
                 {
-                    System.IO.File.WriteAllText(_path, "CHICKENWAR heartbeat (continued)\n");
+                    System.IO.File.WriteAllText(_beatPath, "CHICKENWAR heartbeat (continued)\n");
                     written = 0;
                 }
 
-                System.IO.File.AppendAllText(_path, line + "\n");
+                System.IO.File.AppendAllText(_beatPath, line + "\n");
                 written += line.Length + 1;
             }
             catch
@@ -210,16 +237,115 @@ public class ChickenwarWatchdog : MonoBehaviour
         }
     }
 
-    private void Note(string line)
+    private void OnLog(string message, string stack, LogType type)
     {
         try
         {
-            System.IO.File.AppendAllText(_path,
-                System.DateTime.UtcNow.ToString("HH:mm:ss.fff") + " " + line + "\n");
+            _events++;
+            if (type == LogType.Exception || type == LogType.Error)
+            {
+                _exceptions++;
+            }
+
+            string shortMessage = Shorten(message, 200);
+            string key = (int)type + "|" + shortMessage;
+            int count;
+            if (!_seen.TryGetValue(key, out count))
+            {
+                // A session can print unlimited distinct messages; past this many the rest
+                // share one bucket rather than growing the dictionary without limit.
+                if (_seen.Count > 500)
+                {
+                    key = "misc";
+                    _seen.TryGetValue(key, out count);
+                }
+            }
+
+            count++;
+            _seen[key] = count;
+
+            // First time, then every 200th. This is the whole point: one repeating error must
+            // not be able to erase the rest of the session.
+            if (count == 1)
+            {
+                Emit("[" + type + "] " + shortMessage);
+                if (type == LogType.Exception && !string.IsNullOrEmpty(stack))
+                {
+                    Emit("    " + Shorten(stack, 400));
+                }
+            }
+            else if (count % 200 == 0)
+            {
+                Emit("[x" + count + "] [" + type + "] " + shortMessage);
+            }
+        }
+        catch
+        {
+            // a diagnostic may never take the game down
+        }
+    }
+
+    private void Summarise()
+    {
+        try
+        {
+            string top = string.Empty;
+            string topKey = null;
+            int topCount = 0;
+            int distinct = 0;
+            foreach (KeyValuePair<string, int> pair in _seen)
+            {
+                distinct++;
+                if (pair.Value > topCount)
+                {
+                    topCount = pair.Value;
+                    topKey = pair.Key;
+                }
+            }
+
+            if (topKey != null)
+            {
+                top = Shorten(topKey, 120) + " x" + topCount;
+            }
+
+            Emit("SUMMARY events=" + _events + " exceptions=" + _exceptions
+                 + " distinct=" + distinct + " scene=" + _scene + " fps=" + _fps
+                 + " top=" + top);
         }
         catch
         {
         }
+    }
+
+    private void Emit(string line)
+    {
+        try
+        {
+            if (_eventBytes > 400000)
+            {
+                System.IO.File.WriteAllText(_eventPath, "CHICKENWAR events (continued)\n");
+                _eventBytes = 0;
+            }
+
+            System.IO.File.AppendAllText(_eventPath,
+                System.DateTime.UtcNow.ToString("HH:mm:ss.fff") + " " + line + "\n");
+            _eventBytes += line.Length + 2;
+        }
+        catch
+        {
+            // a diagnostic may never take the game down
+        }
+    }
+
+    private static string Shorten(string text, int limit)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return string.Empty;
+        }
+
+        string flat = text.Replace('\r', ' ').Replace('\n', ' ');
+        return flat.Length <= limit ? flat : flat.Substring(0, limit) + "...";
     }
 
     // What the screen is actually made of, written at the moment it is stuck. This is the
@@ -299,6 +425,58 @@ public class ChickenwarWatchdog : MonoBehaviour
             text.AppendLine("  label scan failed: " + exception.GetType().Name);
         }
 
+        // Draw calls are not obtainable here: ProfilerRecorder is stripped from a release
+        // IL2CPP build, which is why every counter in chickenwar-diag.txt reads -1. These are
+        // scene-weight proxies and are labelled as such - they are NOT draw calls.
+        try
+        {
+            Renderer[] renderers = Resources.FindObjectsOfTypeAll<Renderer>();
+            int visible = 0;
+            int skinned = 0;
+            for (int index = 0; index < renderers.Length; index++)
+            {
+                Renderer renderer = renderers[index];
+                if (renderer == null || !renderer.enabled || !renderer.gameObject.activeInHierarchy)
+                {
+                    continue;
+                }
+
+                visible++;
+                if (renderer is SkinnedMeshRenderer)
+                {
+                    skinned++;
+                }
+            }
+
+            Light[] lights = Resources.FindObjectsOfTypeAll<Light>();
+            int lit = 0;
+            for (int index = 0; index < lights.Length; index++)
+            {
+                if (lights[index] != null && lights[index].enabled && lights[index].gameObject.activeInHierarchy)
+                {
+                    lit++;
+                }
+            }
+
+            Terrain[] terrains = Resources.FindObjectsOfTypeAll<Terrain>();
+            int terrainCount = 0;
+            for (int index = 0; index < terrains.Length; index++)
+            {
+                if (terrains[index] != null && terrains[index].isActiveAndEnabled)
+                {
+                    terrainCount++;
+                }
+            }
+
+            text.AppendLine("  renderers active=" + visible + " skinned=" + skinned
+                            + " lights=" + lit + " terrains=" + terrainCount
+                            + "  (proxy for scene weight, NOT draw calls)");
+        }
+        catch (System.Exception exception)
+        {
+            text.AppendLine("  renderer scan failed: " + exception.GetType().Name);
+        }
+
         try
         {
             MonoBehaviour[] behaviours = Resources.FindObjectsOfTypeAll<MonoBehaviour>();
@@ -358,7 +536,7 @@ public class ChickenwarWatchdog : MonoBehaviour
             text.AppendLine("  behaviour scan failed: " + exception.GetType().Name);
         }
 
-        Note(text.ToString());
+        Emit(text.ToString().TrimEnd());
     }
 
     private static string Describe(GameObject owner)
