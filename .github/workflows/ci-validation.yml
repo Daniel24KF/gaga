@@ -1,0 +1,107 @@
+name: CI Validation & Project Inspection
+
+on:
+  push:
+    paths-ignore:
+      - "PROGRESS.md"
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * 1" # Weekly maintenance validation on Mondays at 03:00 UTC
+
+concurrency:
+  group: ci-validation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Inspect & Validate Repository
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Prepare log directory
+        run: mkdir -p logs
+
+      - name: Check Bash script syntax
+        run: |
+          set -e
+          for f in scripts/*.sh; do
+            [ -e "$f" ] || continue
+            echo "Checking syntax: $f"
+            bash -n "$f"
+          done
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck scripts/*.sh
+          else
+            echo "shellcheck not installed; skipped."
+          fi
+
+      - name: Check Python script syntax
+        run: |
+          set -e
+          for f in scripts/*.py; do
+            [ -e "$f" ] || continue
+            echo "Compiling: $f"
+            python3 -m py_compile "$f"
+          done
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Compile the metadata repair tool (AsmFix)
+        run: |
+          cp tools/asmfix/AsmFix.csproj.txt tools/asmfix/AsmFix.csproj
+          set +e
+          dotnet build tools/asmfix/AsmFix.csproj -c Release --nologo > /tmp/asmfix-build.log 2>&1
+          rc=$?
+          set -e
+          tail -n 25 /tmp/asmfix-build.log
+          # Compiler messages only travel out of this job as annotations, so quote each
+          # error together with the source line it points at.
+          while IFS= read -r message; do
+            line=$(printf '%s' "$message" | sed -n 's/.*Program\.cs(\([0-9]*\),[0-9]*).*/\1/p')
+            echo "::error title=AsmFix build::$message"
+            if [ -n "$line" ]; then
+              echo "::error title=AsmFix source line $line::$(sed -n "${line}p" tools/asmfix/Program.cs | cut -c1-300)"
+            fi
+          done < <(grep -E "error CS" /tmp/asmfix-build.log | sort -u | head -20)
+          exit $rc
+
+      - name: Check tools/ Python syntax
+        run: |
+          set -e
+          for f in tools/*.py; do
+            [ -e "$f" ] || continue
+            echo "Compiling: $f"
+            python3 -m py_compile "$f"
+          done
+
+      - name: Run project inspection
+        run: |
+          python3 scripts/inspect_project.py | tee logs/project-inspection.json
+
+      - name: Run dependency check
+        run: |
+          bash scripts/check_dependencies.sh | tee logs/dependencies.log
+
+      - name: Validate Android build configuration
+        run: |
+          python3 scripts/validate_android_config.py | tee logs/android-config.log
+
+      - name: Upload validation logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-validation-logs-${{ github.run_number }}
+          path: logs/
+          retention-days: 14
