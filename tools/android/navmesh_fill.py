@@ -49,8 +49,34 @@ def main():
             if not match:
                 continue
             known[match.group(1).lower()] = path
-            if navmesh_source is None and "navmesh" in name.lower() and name.endswith(".asset.meta"):
-                navmesh_source = path
+
+    # The surviving navigation asset is not necessarily called "NavMesh": AssetRipper names
+    # things after their scene, and a native asset's meta says mainObjectFileID 19600000 (class
+    # 196, NavMeshData). Both signals are checked, plus the file contents as a last resort -
+    # run 49 reported "no NavMeshData asset found" for something that does exist.
+    for root, _dirs, files in os.walk(assets):
+        for name in files:
+            if navmesh_source is not None:
+                break
+            path = os.path.join(root, name)
+            if name.endswith(".asset.meta"):
+                try:
+                    with open(path, "r", encoding="utf-8", errors="replace") as handle:
+                        text = handle.read(600)
+                except OSError:
+                    continue
+                if "19600000" in text:
+                    navmesh_source = path
+                    break
+                asset = path[:-5]
+                try:
+                    with open(asset, "rb") as handle:
+                        head = handle.read(4096)
+                except OSError:
+                    continue
+                if b"NavMeshData" in head:
+                    navmesh_source = path
+                    break
 
     if navmesh_source is None:
         print("navmesh_fill: no NavMeshData asset found to copy")

@@ -63,17 +63,18 @@ def main():
                 continue
             scanned += 1
 
-            match = MAX_SIZE.search(text)
-            if not match:
+            # A .meta carries one block per platform (DefaultTexturePlatform, Android, iPhone).
+            # The first draft edited only the first occurrence, which left the Android override
+            # at 2048 - so the import size never changed and the APK barely moved.
+            matches = list(MAX_SIZE.finditer(text))
+            if not matches:
                 continue
-            current = int(match.group(2))
+            current = int(matches[0].group(2))
             if current <= args.target:
                 already += 1
                 continue
 
             lowered = name.lower()
-            if args.compression >= 0 and args.compression != current:
-                pass
             if any(token in lowered for token in SKIP_TOKENS):
                 skipped_data += 1
                 continue
@@ -85,15 +86,14 @@ def main():
                 examples.append("%s %d->%d" % (os.path.basename(name)[:-5], current, args.target))
 
             if args.compression >= 0:
-                # Format, not size: CompressedHQ keeps a higher-quality block mode and costs
-                # more memory for a difference nobody sees at phone viewing distance.
-                import re as _re
-                text = _re.sub(r"(textureCompression:\s*)\d+", r"\g<1>%d" % args.compression, text)
                 recoded += 1
+
+            if args.compression >= 0:
+                text = re.sub(r"(textureCompression:\s*)\d+", r"\g<1>%d" % args.compression, text)
 
             if args.dry_run:
                 continue
-            text = text[: match.start(2)] + str(args.target) + text[match.end(2):]
+            text = MAX_SIZE.sub(lambda m: m.group(1) + "maxTextureSize: " + str(args.target), text)
             try:
                 with open(path, "w", encoding="utf-8") as handle:
                     handle.write(text)

@@ -57,8 +57,8 @@ env:
   # AssetRipper's assets untouched.
   TEXTURE_PASS: "false"
   PNG_PASS: "false"
-  TEXTURE_META_PASS: "true"
-  PIPELINE_REV: "mobile-v34"
+  TEXTURE_META_PASS: "false"
+  PIPELINE_REV: "mobile-v35"
 
 jobs:
   apk:
@@ -829,10 +829,12 @@ jobs:
         env:
           # Each pass can be switched off on its own, so a deploy regression names its cause
           # instead of costing an hour of bisecting.
-          MATERIAL_FILL: "true"
-          INSTANCING_PASS: "true"
-          MESH_PASS: "true"
-          AUDIO_PASS: "true"
+          # Off after run 49 brought back "Preparing routes...". Runtime C# never caused this;
+          # every asset pass did, so they are all off until each is tested on its own.
+          MATERIAL_FILL: "false"
+          INSTANCING_PASS: "false"
+          MESH_PASS: "false"
+          AUDIO_PASS: "false"
         run: |
           set +e
           # White shapes on the device (scope lens, window, foliage cards) are materials whose
@@ -875,7 +877,7 @@ jobs:
       - name: Scene dependency audit and navigation fill
         if: env.DRY_RUN != 'true'
         env:
-          NAVMESH_FILL: "true"
+          NAVMESH_FILL: "false"
         run: |
           set +e
           # One map loads, three hang before the deploy screen. The project has nine
