@@ -15,7 +15,7 @@ NAVMESH: NavMesh=118 NavMeshData=9 NAVMESH DATA: assets=1 scenes_mentioning_navm
 GATE: 'Preparing routes' not in the decompiled tree
 ```
 
-## Coridction 1 — `payload_fingerprint` did not exist
+## Correction 1 — `payload_fingerprint` did not exist
 
 `git log --all -S payload_fingerprint` is empty in every reachable branch. No such audit
 was ever printed. A baseline could therefore not be *proven*; the claim that one existed was
