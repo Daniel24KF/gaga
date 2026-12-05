@@ -33,6 +33,14 @@ class ScopePatchTests(unittest.TestCase):
             self.assertEqual(shader.read_text(), CANDIDATE.read_text())
             self.assertEqual(hashlib.sha256(meta.read_bytes()).hexdigest(), before)
 
+    def test_candidate_exposes_original_properties_and_samples_scope_image(self):
+        source = CANDIDATE.read_text()
+        for name in module.PROPERTIES:
+            self.assertIn(name, source)
+        self.assertIn('_OpticTex.Sample(sampler_OpticTex, uv)', source)
+        self.assertNotIn(module.MARKER, source)
+        self.assertNotIn(module.WHITE_RETURN, source)
+
     def test_refuses_ambiguous_or_non_dummy(self):
         with tempfile.TemporaryDirectory() as tmp:
             assets, shader, _ = self.fixture(Path(tmp))

@@ -20,8 +20,10 @@ Shader "BodycamPrototype/Physical Scope Glass" {
             #pragma fragment frag
             float4x4 unity_ObjectToWorld;
             float4x4 unity_MatrixVP;
-            sampler2D _OpticTex;
-            sampler2D _ReticleTex;
+            Texture2D<float4> _OpticTex;
+            SamplerState sampler_OpticTex;
+            Texture2D<float4> _ReticleTex;
+            SamplerState sampler_ReticleTex;
             float _OpticActive, _ReticleMode, _Brightness, _UseReticleTexture;
             float _ReticleScale, _ReticleDark;
             struct Vertex_Stage_Input {
@@ -42,13 +44,13 @@ Shader "BodycamPrototype/Physical Scope Glass" {
                 // The original UV mapping and reticle behaviour were not recovered. This is
                 // intentionally conservative and must be checked on the actual lens mesh.
                 float2 uv = input.uv;
-                float3 scene = tex2D(_OpticTex, uv).rgb;
+                float3 scene = _OpticTex.Sample(sampler_OpticTex, uv).rgb;
                 float2 p = (uv - 0.5) * max(_ReticleScale, 0.01);
                 float crosshair = max((1.0 - step(0.002, abs(p.x))) * (1.0 - step(0.16, abs(p.y))),
                                       (1.0 - step(0.002, abs(p.y))) * (1.0 - step(0.16, abs(p.x))));
                 float dotMark = 1.0 - step(0.008, length(p));
                 float mark = _ReticleMode >= 2.5 ? dotMark : crosshair;
-                float4 nativeReticle = tex2D(_ReticleTex, p + 0.5);
+                float4 nativeReticle = _ReticleTex.Sample(sampler_ReticleTex, p + 0.5);
                 float3 markColor = (_ReticleDark > 0.5) ? float3(0, 0, 0) : float3(1, 0.1, 0.05) * _Brightness;
                 if (_UseReticleTexture > 0.5) {
                     scene = lerp(scene, nativeReticle.rgb * _Brightness, nativeReticle.a);

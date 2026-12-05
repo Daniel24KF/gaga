@@ -60,7 +60,9 @@ placement, inactive appearance and property binding are assumptions; it is neith
 original shader nor a verified fix. `replace_scope_shader.py` defaults to dry-run and
 refuses to modify a non-dummy or ambiguous shader; the tests verify that the `.meta`
 file is not changed. The candidate is **not wired into any build** and has not been
-compiled with Unity or tested on a device.
+compiled with Unity or tested on a device. Its `Texture2D<float4>`, `SamplerState`
+and `.Sample(...)` syntax follows the exported `BodycamPrototype/Lens.shader` found
+in the same asset export; compatibility of the complete candidate is still unverified.
 
 ## Invalid blit calls
 
