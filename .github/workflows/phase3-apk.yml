@@ -62,7 +62,7 @@ env:
   SCOPE_SHADER_PASS: "true"
   # The scope shader deliberately changes the payload; retain before/after fingerprints.
   FINGERPRINT_REQUIRE_UNCHANGED: "false"
-  PIPELINE_REV: "scope-output-720-experiment-v1"
+  PIPELINE_REV: "battle-performance-experiment-v1"
 
 jobs:
   apk:

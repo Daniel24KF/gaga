@@ -152,6 +152,10 @@ public class ChickenwarTouchControls : MonoBehaviour
     private int _nativeScreenWidth;
     private int _nativeScreenHeight;
     private bool _shadows = true;
+    private readonly List<Behaviour> _disabledDesktopDisplays = new List<Behaviour>();
+    private System.Type _desktopDisplayType;
+    private bool _desktopDisplaySearched;
+    private float _desktopDisplayScanAt;
     private bool _skyLight = true;
     private bool _warmShaders;
     private string _lightingScene;
@@ -245,6 +249,16 @@ public class ChickenwarTouchControls : MonoBehaviour
         _mipLimit = PlayerPrefs.GetInt(PrefMipLimit, 1);
         _resTarget = PlayerPrefs.GetInt(PrefResTarget, 0);
         _shadows = PlayerPrefs.GetInt(PrefShadows, 1) == 1;
+        if (Application.platform == RuntimePlatform.Android && PlayerPrefs.GetInt("cw_battle_perf55_initialized", 0) == 0)
+        {
+            // One-time opt-in default for the experimental performance build. The existing
+            // quality and shadow controls remain available and retain later user choices.
+            PlayerPrefs.SetInt(PrefPreset, 0);
+            PlayerPrefs.SetInt(PrefShadows, 0);
+            PlayerPrefs.SetInt("cw_battle_perf55_initialized", 1);
+            PlayerPrefs.Save();
+            _shadows = false;
+        }
         _skyLight = PlayerPrefs.GetInt(PrefSkyLight, 1) == 1;
         _warmShaders = PlayerPrefs.GetInt(PrefWarm, 0) == 1;
         _stickScale = PlayerPrefs.GetFloat(PrefStick, 1f);
@@ -342,6 +356,57 @@ public class ChickenwarTouchControls : MonoBehaviour
         }
     }
 
+    // Experimental Android-only workaround for the desktop display Update exception.
+    // Only disable already-enabled instances during gameplay, and restore those instances
+    // in MainMenu: this component also manages display settings, not just the failing call.
+    private void UpdateDesktopDisplayWorkaround()
+    {
+        if (Application.platform != RuntimePlatform.Android || Time.unscaledTime < _desktopDisplayScanAt)
+            return;
+        _desktopDisplayScanAt = Time.unscaledTime + 2f;
+        try
+        {
+            string scene = SceneManager.GetActiveScene().name;
+            if (string.IsNullOrEmpty(scene) || scene.IndexOf("MainMenu", System.StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                RestoreDesktopDisplays();
+                return;
+            }
+            if (!_desktopDisplaySearched)
+            {
+                _desktopDisplaySearched = true;
+                foreach (System.Reflection.Assembly assembly in System.AppDomain.CurrentDomain.GetAssemblies())
+                {
+                    _desktopDisplayType = assembly.GetType("BodycamPrototype.BCDisplaySettings", false);
+                    if (_desktopDisplayType != null) break;
+                }
+            }
+            if (_desktopDisplayType == null) return;
+            foreach (Object component in Object.FindObjectsOfType(_desktopDisplayType))
+            {
+                Behaviour behaviour = component as Behaviour;
+                if (behaviour == null || !behaviour.enabled) continue;
+                behaviour.enabled = false;
+                _disabledDesktopDisplays.Add(behaviour);
+                Debug.Log("CHICKENWAR: suspended desktop display updater during battle (experimental)");
+            }
+        }
+        catch (System.Exception exception)
+        {
+            Debug.LogWarning("CHICKENWAR display workaround unavailable: " + exception.Message);
+            _desktopDisplayScanAt = Time.unscaledTime + 30f;
+        }
+    }
+
+    private void RestoreDesktopDisplays()
+    {
+        foreach (Behaviour behaviour in _disabledDesktopDisplays)
+        {
+            if (behaviour != null) behaviour.enabled = true;
+        }
+        _disabledDesktopDisplays.Clear();
+    }
+
     private void Update()
     {
         if (_dormant)
@@ -351,6 +416,7 @@ public class ChickenwarTouchControls : MonoBehaviour
 
         try
         {
+            UpdateDesktopDisplayWorkaround();
             Pump();
             AutoScale();
             if (_lightingScene != UnityEngine.SceneManagement.SceneManager.GetActiveScene().name)
@@ -2088,9 +2154,9 @@ public class ChickenwarTouchControls : MonoBehaviour
             QualitySettings.anisotropicFiltering = AnisotropicFiltering.Enable;
         }
 
-        // Physics at 50 Hz instead of the default 50/60: on Low the saving is real and the feel
-        // cost is contained, and it is the only gameplay constant this layer touches.
-        Time.fixedDeltaTime = _preset == 0 ? 0.0333f : 0.02f;
+        // Keep physics at 50 Hz across presets; the performance default must not slow
+        // simulation ticks merely because it reduces rendering quality.
+        Time.fixedDeltaTime = 0.02f;
 
         QualitySettings.globalTextureMipmapLimit = _mipLimit;
         ApplyRenderScale();
