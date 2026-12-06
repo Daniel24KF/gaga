@@ -65,7 +65,7 @@ env:
   CASING_PREFAB_PASS: "true"
   # The targeted shader experiments deliberately change the payload; retain fingerprints.
   FINGERPRINT_REQUIRE_UNCHANGED: "false"
-  PIPELINE_REV: "battle-disable-casing-v1"
+  PIPELINE_REV: "battle-disable-casing-diagnostics-v2"
 
 jobs:
   apk:
@@ -885,8 +885,15 @@ jobs:
             echo "::error title=Casing prefab::Baseline unchanged gate is enabled; refusing asset edit"
             exit 1
           fi
+          set +e
           set -o pipefail
-          python3 tools/android/disable_casing_prefab.py "$PROJECT_PATH/Assets" --apply | tee /tmp/diag/casing-prefab.log
+          python3 tools/android/disable_casing_prefab.py "$PROJECT_PATH/Assets" --apply 2>&1 | tee /tmp/diag/casing-prefab.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Casing prefab failure::$(tail -n 3 /tmp/diag/casing-prefab.log | tr '\n' ' ')"
+            exit "$rc"
+          fi
           sed 's/^/::notice title=Casing prefab experiment::/' /tmp/diag/casing-prefab.log
 
       - name: Cap imported texture size (metadata only, no pixel data)
