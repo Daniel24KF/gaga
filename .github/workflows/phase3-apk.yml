@@ -65,7 +65,7 @@ env:
   CASING_PREFAB_PASS: "true"
   # The targeted shader experiments deliberately change the payload; retain fingerprints.
   FINGERPRINT_REQUIRE_UNCHANGED: "false"
-  PIPELINE_REV: "battle-casing-guid-investigation-v3"
+  PIPELINE_REV: "battle-casing-export-evidence-v4"
 
 jobs:
   apk:
@@ -885,6 +885,8 @@ jobs:
             echo "::error title=Casing prefab::Baseline unchanged gate is enabled; refusing asset edit"
             exit 1
           fi
+          # Preserve only the small target and its meta as diagnostic evidence, before editing.
+          python3 -c 'import pathlib, shutil, sys; p=list(pathlib.Path(sys.argv[1]).rglob("BC_Casing.prefab")); [(shutil.copy2(x, "/tmp/diag/casing-export.prefab"), shutil.copy2(str(x)+".meta", "/tmp/diag/casing-export.prefab.meta")) for x in p if len(p)==1 and pathlib.Path(str(x)+".meta").is_file()]' "$PROJECT_PATH/Assets"
           set +e
           set -o pipefail
           python3 tools/android/disable_casing_prefab.py "$PROJECT_PATH/Assets" --apply 2>&1 | tee /tmp/diag/casing-prefab.log
@@ -1249,6 +1251,9 @@ jobs:
             /tmp/assetripper.log
             /tmp/unity-build.log
             /tmp/diag/render-evidence.log
+            /tmp/diag/casing-export.prefab
+            /tmp/diag/casing-export.prefab.meta
+            /tmp/diag/casing-prefab.log
             ${{ env.PROJECT_PATH }}/Logs/**
           retention-days: 7
           if-no-files-found: ignore
