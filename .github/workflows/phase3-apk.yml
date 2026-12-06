@@ -62,10 +62,10 @@ env:
   SCOPE_SHADER_PASS: "true"
   EFFECT_SHADER_PASS: "true"
   HITBLUR_SHADER_PASS: "true"
-  CASING_PREFAB_PASS: "true"
+  CASING_PREFAB_PASS: "false"
   # The targeted shader experiments deliberately change the payload; retain fingerprints.
   FINGERPRINT_REQUIRE_UNCHANGED: "false"
-  PIPELINE_REV: "battle-casing-normalized-guard-v5"
+  PIPELINE_REV: "battle-casing-spawn-suppression-v1"
 
 jobs:
   apk:

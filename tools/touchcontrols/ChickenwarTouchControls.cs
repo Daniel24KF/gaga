@@ -527,8 +527,85 @@ public class ChickenwarTouchControls : MonoBehaviour
         }
     }
 
+    // BCWeapon's casing-eject method returns when casingPrefab is null. Clear only that
+    // visual prefab on active weapons; bullets, hits, muzzle effects and audio are untouched.
+    // Weapon instances can appear during battle, so this is reapplied periodically.
+    private readonly Dictionary<Object, GameObject> _weaponCasings = new Dictionary<Object, GameObject>();
+    private System.Type _weaponType;
+    private System.Reflection.FieldInfo _casingField;
+    private float _casingScanAt;
+    private string _casingScene;
+    private bool _casingTypeReported;
+
+    private void RestoreWeaponCasings()
+    {
+        if (_casingField != null)
+        {
+            foreach (KeyValuePair<Object, GameObject> entry in _weaponCasings)
+            {
+                try
+                {
+                    if (entry.Key != null && entry.Value != null && _casingField.GetValue(entry.Key) == null)
+                        _casingField.SetValue(entry.Key, entry.Value);
+                }
+                catch (System.Exception exception)
+                {
+                    Debug.LogWarning("CHICKENWAR casing restore: " + exception.Message);
+                }
+            }
+        }
+        _weaponCasings.Clear();
+    }
+
+    private void UpdateWeaponCasings()
+    {
+        if (Application.platform != RuntimePlatform.Android) return;
+        string scene = SceneManager.GetActiveScene().name;
+        bool battle = !string.IsNullOrEmpty(scene) && scene.IndexOf("MainMenu", System.StringComparison.OrdinalIgnoreCase) < 0;
+        if (_casingScene != scene || !battle)
+        {
+            RestoreWeaponCasings();
+            _casingScene = scene;
+            if (!battle) return;
+            _casingScanAt = 0f;
+        }
+        if (Time.unscaledTime < _casingScanAt) return;
+        _casingScanAt = Time.unscaledTime + 1f;
+        try
+        {
+            if (_weaponType == null) _weaponType = PostType("BodycamPrototype.BCWeapon");
+            if (_weaponType == null) return;
+            if (_casingField == null) _casingField = _weaponType.GetField("casingPrefab");
+            if (_casingField == null || _casingField.FieldType != typeof(GameObject))
+            {
+                if (!_casingTypeReported)
+                {
+                    Debug.LogWarning("CHICKENWAR casing: BCWeapon.casingPrefab unavailable");
+                    _casingTypeReported = true;
+                }
+                return;
+            }
+            int changed = 0;
+            foreach (Object weapon in Object.FindObjectsOfType(_weaponType))
+            {
+                GameObject prefab = _casingField.GetValue(weapon) as GameObject;
+                if (prefab == null) continue;
+                if (!_weaponCasings.ContainsKey(weapon)) _weaponCasings.Add(weapon, prefab);
+                _casingField.SetValue(weapon, null);
+                changed++;
+            }
+            if (changed > 0) Debug.Log("CHICKENWAR casing: suppressed prefab on " + changed + " weapon(s)");
+        }
+        catch (System.Exception exception)
+        {
+            Debug.LogWarning("CHICKENWAR casing suppression unavailable: " + exception.Message);
+            _casingScanAt = Time.unscaledTime + 30f;
+        }
+    }
+
     private void OnDestroy()
     {
+        RestoreWeaponCasings();
         RestorePostSettings();
     }
 
@@ -543,6 +620,7 @@ public class ChickenwarTouchControls : MonoBehaviour
         {
             UpdateDesktopDisplayWorkaround();
             UpdatePostSettings();
+            UpdateWeaponCasings();
             // Reapply selected shadow and Low quality limits if game code overwrites them.
             // The post-processing layer itself stays enabled; the run-56 bypass was reverted.
             if (Application.platform == RuntimePlatform.Android && Time.unscaledTime >= _shadowCheckAt)
