@@ -61,9 +61,10 @@ env:
   # Scope-only experiment: other asset passes remain off; the successful run-50 APK is the fallback.
   SCOPE_SHADER_PASS: "true"
   EFFECT_SHADER_PASS: "true"
+  HITBLUR_SHADER_PASS: "true"
   # The targeted shader experiments deliberately change the payload; retain fingerprints.
   FINGERPRINT_REQUIRE_UNCHANGED: "false"
-  PIPELINE_REV: "battle-effects-alpha-experiment-v1"
+  PIPELINE_REV: "battle-hitblur-passthrough-v1"
 
 jobs:
   apk:
@@ -864,6 +865,17 @@ jobs:
           set -o pipefail
           python3 tools/android/replace_effect_shaders.py "$PROJECT_PATH/Assets" --apply | tee /tmp/diag/effect-shader.log
           sed 's/^/::notice title=Effect shader experiment::/' /tmp/diag/effect-shader.log
+
+      - name: Optional HitBlur two-pass experiment
+        if: env.DRY_RUN != 'true' && env.HITBLUR_SHADER_PASS == 'true'
+        run: |
+          if [ "$FINGERPRINT_REQUIRE_UNCHANGED" = "true" ]; then
+            echo "::error title=HitBlur shader::Baseline unchanged gate is enabled; refusing asset edit"
+            exit 1
+          fi
+          set -o pipefail
+          python3 tools/android/replace_hitblur_shader.py "$PROJECT_PATH/Assets" --apply | tee /tmp/diag/hitblur-shader.log
+          sed 's/^/::notice title=HitBlur shader experiment::/' /tmp/diag/hitblur-shader.log
 
       - name: Cap imported texture size (metadata only, no pixel data)
         if: env.DRY_RUN != 'true' && env.TEXTURE_META_PASS != 'false'
