@@ -24,10 +24,11 @@ def prepare(assets, apply=False):
     if not meta.is_file() or meta.is_symlink():
         raise ValueError('missing or symlinked prefab meta')
     meta_bytes = meta.read_bytes()
-    if ('guid: ' + GUID).encode() not in meta_bytes.splitlines():
-        raise ValueError('unexpected prefab GUID')
     raw = path.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
+    if ('guid: ' + GUID).encode() not in meta_bytes.splitlines():
+        guid_lines = [line.decode('ascii', errors='replace') for line in meta_bytes.splitlines() if line.startswith(b'guid: ')]
+        raise ValueError('unexpected prefab GUID: %s; source_sha256=%s; root_pattern_count=%d' % (guid_lines, digest, raw.count(OLD)))
     if digest != EXPECTED or raw.count(OLD) != 1:
         raise ValueError('unexpected prefab content/hash: ' + digest)
     output = raw.replace(OLD, NEW, 1)
