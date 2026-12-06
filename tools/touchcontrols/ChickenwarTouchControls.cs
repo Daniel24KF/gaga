@@ -430,6 +430,108 @@ public class ChickenwarTouchControls : MonoBehaviour
         _disabledDesktopDisplays.Clear();
     }
 
+    // Low-only targeted bypass of known broken post-processing passes. The layer stays on.
+    private readonly Dictionary<Object, object> _postOriginal = new Dictionary<Object, object>();
+    private readonly Dictionary<Object, System.Reflection.FieldInfo> _postFields = new Dictionary<Object, System.Reflection.FieldInfo>();
+    private string _postScene;
+    private float _postScanAt;
+
+    private static System.Type PostType(string name)
+    {
+        foreach (System.Reflection.Assembly assembly in System.AppDomain.CurrentDomain.GetAssemblies())
+        {
+            System.Type type = assembly.GetType(name, false);
+            if (type != null) return type;
+        }
+        return null;
+    }
+
+    private void RestorePostSettings()
+    {
+        foreach (KeyValuePair<Object, object> entry in _postOriginal)
+        {
+            try { if (entry.Key != null) _postFields[entry.Key].SetValue(entry.Key, entry.Value); }
+            catch (System.Exception exception) { Debug.LogWarning("CHICKENWAR post restore: " + exception.Message); }
+        }
+        _postOriginal.Clear();
+        _postFields.Clear();
+    }
+
+    private void OverridePostSetting(Object target, System.Reflection.FieldInfo field, object value)
+    {
+        object original = field.GetValue(target);
+        if (object.Equals(original, value)) return;
+        if (!_postOriginal.ContainsKey(target))
+        {
+            _postOriginal.Add(target, original);
+            _postFields.Add(target, field);
+        }
+        field.SetValue(target, value);
+        Debug.Log("CHICKENWAR Low post: " + target.GetType().Name + "." + field.Name + "=" + value);
+    }
+
+    private void UpdatePostSettings()
+    {
+        if (Application.platform != RuntimePlatform.Android) return;
+        string scene = SceneManager.GetActiveScene().name;
+        bool battle = !string.IsNullOrEmpty(scene) && scene.IndexOf("MainMenu", System.StringComparison.OrdinalIgnoreCase) < 0;
+        if (_postScene != scene || !battle || _preset != 0)
+        {
+            RestorePostSettings();
+            _postScene = scene;
+            if (!battle || _preset != 0) return;
+            _postScanAt = 0f;
+        }
+        if (Time.unscaledTime < _postScanAt) return;
+        _postScanAt = Time.unscaledTime + 5f;
+        try
+        {
+            System.Type layerType = PostType("UnityEngine.Rendering.PostProcessing.PostProcessLayer");
+            if (layerType != null)
+            {
+                var aa = layerType.GetField("antialiasingMode");
+                if (aa != null && aa.FieldType.IsEnum)
+                {
+                    object none = System.Enum.Parse(aa.FieldType, "None");
+                    foreach (Object layer in Object.FindObjectsOfType(layerType))
+                        if (aa.GetValue(layer).ToString() == "SubpixelMorphologicalAntialiasing")
+                            OverridePostSetting(layer, aa, none);
+                }
+            }
+            System.Type volumeType = PostType("UnityEngine.Rendering.PostProcessing.PostProcessVolume");
+            if (volumeType == null) return;
+            var profileProperty = volumeType.GetProperty("profile");
+            if (profileProperty == null) return;
+            foreach (Object volume in Object.FindObjectsOfType(volumeType))
+            {
+                object profile = profileProperty.GetValue(volume, null); // runtime clone, not shared asset
+                if (profile == null) continue;
+                var field = profile.GetType().GetField("settings");
+                var settings = field == null ? null : field.GetValue(profile) as System.Collections.IEnumerable;
+                if (settings == null) continue;
+                foreach (object setting in settings)
+                {
+                    Object target = setting as Object;
+                    if (target == null) continue;
+                    string name = target.GetType().FullName;
+                    if (name != "UnityEngine.Rendering.PostProcessing.Bloom" && name != "UnityEngine.Rendering.PostProcessing.ColorGrading") continue;
+                    var active = target.GetType().GetField("active");
+                    if (active != null && active.FieldType == typeof(bool)) OverridePostSetting(target, active, false);
+                }
+            }
+        }
+        catch (System.Exception exception)
+        {
+            Debug.LogWarning("CHICKENWAR Low post workaround unavailable: " + exception.Message);
+            _postScanAt = Time.unscaledTime + 30f;
+        }
+    }
+
+    private void OnDestroy()
+    {
+        RestorePostSettings();
+    }
+
     private void Update()
     {
         if (_dormant)
@@ -440,8 +542,9 @@ public class ChickenwarTouchControls : MonoBehaviour
         try
         {
             UpdateDesktopDisplayWorkaround();
+            UpdatePostSettings();
             // Reapply selected shadow and Low quality limits if game code overwrites them.
-            // Do not disable post-processing; the run-56 bypass was reverted.
+            // The post-processing layer itself stays enabled; the run-56 bypass was reverted.
             if (Application.platform == RuntimePlatform.Android && Time.unscaledTime >= _shadowCheckAt)
             {
                 _shadowCheckAt = Time.unscaledTime + 2f;
