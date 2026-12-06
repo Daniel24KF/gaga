@@ -211,6 +211,7 @@ jobs:
           mkdir -p /tmp/diag
           python3 tools/android/render_evidence.py "$PROJECT_PATH/Assets" "$RUNNER_TEMP/cw_decompiled" --source-output /tmp/diag/blit-context.txt > /tmp/diag/render-evidence.log
           python3 tools/android/material_audit.py "$PROJECT_PATH/Assets" --top 8 > /tmp/diag/material-audit.log
+          python3 tools/android/effect_evidence.py "$PROJECT_PATH/Assets" > /tmp/diag/effect-evidence.log
           python3 tools/android/scene_refs_audit.py "$PROJECT_PATH/Assets" --top 8 > /tmp/diag/scene-refs.log
           # The first investigation identified these exact candidates. Copy only bounded text
           # files for examination; no project asset or game assembly is modified.
@@ -219,7 +220,7 @@ jobs:
           from pathlib import Path
           import shutil
           dest = Path('/tmp/diag/selected')
-          for root, names in ((Path(os.environ['RUNNER_TEMP']) / 'cw_decompiled', ['BodycamPrototype/BCOptics.cs', 'BodycamPrototype/BCCombatFeedback.cs', 'BodycamPrototype/BCTacticalWorld.cs', 'BodycamPrototype/BCFrontEnd.cs']), (Path(os.environ['PROJECT_PATH']) / 'Assets', ['Shader/BodycamPrototype_Physical Scope Glass.shader', 'Material/M4A1ScopeGlass.mat', 'Material/ScopeGlass.mat'])):
+          for root, names in ((Path(os.environ['RUNNER_TEMP']) / 'cw_decompiled', ['BodycamPrototype/BCOptics.cs', 'BodycamPrototype/BCCombatFeedback.cs', 'BodycamPrototype/BCRenderClarity.cs', 'BodycamPrototype/BCTacticalWorld.cs', 'BodycamPrototype/BCFrontEnd.cs']), (Path(os.environ['PROJECT_PATH']) / 'Assets', ['Shader/BodycamPrototype_Physical Scope Glass.shader', 'Material/M4A1ScopeGlass.mat', 'Material/ScopeGlass.mat'])):
               for name in names:
                   src = root / name
                   if not src.is_file():
@@ -240,7 +241,7 @@ jobs:
                   if line.startswith(('render_evidence:', 'load_evidence:', 'scope_candidate:', 'blit_candidate:', 'load_candidate:', 'material_audit:', 'scene_refs:')):
                       print('::notice title=Investigation::' + line[:900].replace('%', '%25').replace('\r', '%0D'))
           PYCODE
-          rclone copy /tmp/diag "gdrive:chickenwar-logs/investigation-${{ github.run_number }}" --include 'render-evidence.log' --include 'blit-context.txt' --include 'material-audit.log' --include 'scene-refs.log' --include 'selected/**' --retries 2 || echo "::warning::Could not copy evidence to Drive; artifact still available"
+          rclone copy /tmp/diag "gdrive:chickenwar-logs/investigation-${{ github.run_number }}" --include 'render-evidence.log' --include 'effect-evidence.log' --include 'blit-context.txt' --include 'material-audit.log' --include 'scene-refs.log' --include 'selected/**' --retries 2 || echo "::warning::Could not copy evidence to Drive; artifact still available"
       - name: Upload evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -248,6 +249,7 @@ jobs:
           name: chickenwar-investigation-${{ github.run_number }}
           path: |
             /tmp/diag/render-evidence.log
+            /tmp/diag/effect-evidence.log
             /tmp/diag/blit-context.txt
             /tmp/diag/material-audit.log
             /tmp/diag/scene-refs.log
