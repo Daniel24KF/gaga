@@ -130,6 +130,8 @@ public class ChickenwarTouchControls : MonoBehaviour
     private float _wheel;
     private bool _fire;
     private bool _aim;
+    private bool _aimLatched;
+    private string _aimScene;
 
     private int _moveTouch = -1;
     private Vector2 _stickOrigin;
@@ -319,10 +321,30 @@ public class ChickenwarTouchControls : MonoBehaviour
 
     private void OnApplicationFocus(bool focused)
     {
-        if (focused && Screen.width < Screen.height)
+        if (!focused)
+        {
+            ReleaseAim();
+            if (_mouse != null) PushMouse();
+        }
+        else if (Screen.width < Screen.height)
         {
             ForceLandscape();
         }
+    }
+
+    private void OnApplicationPause(bool paused)
+    {
+        if (paused)
+        {
+            ReleaseAim();
+            if (_mouse != null) PushMouse();
+        }
+    }
+
+    private void ReleaseAim()
+    {
+        _aimLatched = false;
+        _aim = false;
     }
 
     // The screenshot showed Android's shade pulled down over the game: a look-swipe that
@@ -1575,10 +1597,17 @@ public class ChickenwarTouchControls : MonoBehaviour
     {
         _held.Clear();
         _fire = false;
-        _aim = false;
+        string scene = SceneManager.GetActiveScene().name;
+        if (_aimScene != scene || _menuActive || _panelOpen || _hidden)
+        {
+            ReleaseAim();
+            _aimScene = scene;
+        }
+        _aim = _aimLatched;
 
         if (_touchscreen == null)
         {
+            ReleaseAim();
             _roles.Clear();
             _buttonTouch.Clear();
             _lastPosition.Clear();
@@ -1716,6 +1745,9 @@ public class ChickenwarTouchControls : MonoBehaviour
 
             if (label != null)
             {
+                // AssignRole runs once for a new finger, not once per held frame.
+                if (label == "AIM")
+                    _aimLatched = !_aimLatched;
                 _buttonTouch[id] = label;
                 return Role.Button;
             }
@@ -1812,7 +1844,7 @@ public class ChickenwarTouchControls : MonoBehaviour
 
     private void ApplyButtons()
     {
-        _aim = false;
+        _aim = _aimLatched && !_menuActive && !_panelOpen && !_hidden;
         foreach (KeyValuePair<int, string> entry in _buttonTouch)
         {
             if (!_alive.Contains(entry.Key))
@@ -1826,7 +1858,7 @@ public class ChickenwarTouchControls : MonoBehaviour
                     _fire = true;
                     break;
                 case "AIM":
-                    _aim = true;
+                    // Latched on touch begin; holding the same finger never retriggers it.
                     break;
                 case "JUMP":
                     _held.Add(Key.Space);

@@ -64,7 +64,7 @@ env:
   HITBLUR_SHADER_PASS: "true"
   # The targeted shader experiments deliberately change the payload; retain fingerprints.
   FINGERPRINT_REQUIRE_UNCHANGED: "false"
-  PIPELINE_REV: "battle-hitblur-passthrough-v1"
+  PIPELINE_REV: "battle-hitblur-toggle-aim-v1"
 
 jobs:
   apk:
