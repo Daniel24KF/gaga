@@ -62,9 +62,10 @@ env:
   SCOPE_SHADER_PASS: "true"
   EFFECT_SHADER_PASS: "true"
   HITBLUR_SHADER_PASS: "true"
+  CASING_PREFAB_PASS: "true"
   # The targeted shader experiments deliberately change the payload; retain fingerprints.
   FINGERPRINT_REQUIRE_UNCHANGED: "false"
-  PIPELINE_REV: "battle-combined-targeted-post-v1"
+  PIPELINE_REV: "battle-disable-casing-v1"
 
 jobs:
   apk:
@@ -876,6 +877,17 @@ jobs:
           set -o pipefail
           python3 tools/android/replace_hitblur_shader.py "$PROJECT_PATH/Assets" --apply | tee /tmp/diag/hitblur-shader.log
           sed 's/^/::notice title=HitBlur shader experiment::/' /tmp/diag/hitblur-shader.log
+
+      - name: Optional disable cosmetic casing prefab
+        if: env.DRY_RUN != 'true' && env.CASING_PREFAB_PASS == 'true'
+        run: |
+          if [ "$FINGERPRINT_REQUIRE_UNCHANGED" = "true" ]; then
+            echo "::error title=Casing prefab::Baseline unchanged gate is enabled; refusing asset edit"
+            exit 1
+          fi
+          set -o pipefail
+          python3 tools/android/disable_casing_prefab.py "$PROJECT_PATH/Assets" --apply | tee /tmp/diag/casing-prefab.log
+          sed 's/^/::notice title=Casing prefab experiment::/' /tmp/diag/casing-prefab.log
 
       - name: Cap imported texture size (metadata only, no pixel data)
         if: env.DRY_RUN != 'true' && env.TEXTURE_META_PASS != 'false'
