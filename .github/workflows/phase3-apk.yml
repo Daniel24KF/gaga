@@ -1,0 +1,1259 @@
+name: Phase 3 - Reconstruct -> Android APK
+
+# Licensing / Unity setup / Linux libs / CLI build mirror the working Dummywar
+# workflow (buildalon/unity-setup@v3 + buildalon/activate-unity-license@v3 +
+# direct "$UNITY_EDITOR_PATH" -batchmode build). Only the reconstruction steps
+# are new; nothing from the proven parts was rewritten.
+#
+# M0 = DRY_RUN "true"   -> archive -> AssetRipper export -> inventory + disk report.
+# M1 = DRY_RUN "false"  -> + Unity compile + APK artifact.
+#      M1 is a BUILD TEST only: it proves the project compiles and an APK is
+#      produced. It is NOT a claim that the game is playable - touch controls
+#      land in M3.
+#
+# workflow_dispatch inputs do not register until this file is on the default
+# branch, so the branch-runnable switches are the two literals in `env` below.
+#
+# Secrets: GDRIVE_RCLONE_CONF (existing, read-only),
+#          UNITY_USERNAME + UNITY_PASSWORD (same format as Dummywar).
+# Public repo: APK artifacts are publicly downloadable by design (accepted).
+# Retention: 7 days.
+# (pipeline revision marker - bumping it is what re-triggers a run from this branch)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/phase3-apk.yml"
+
+# Personal seats cannot be activated in parallel.
+concurrency:
+  group: phase3-apk
+  cancel-in-progress: false
+
+env:
+  UNITY_VERSION: 6000.0.67f1
+  PROJECT_PATH: game
+  # ---- branch-runnable switches -------------------------------------------
+  DRY_RUN: "false"      # "true" = M0 only. "false" = M1 (Unity + APK).
+  # arm64  => IL2CPP + ARM64  (the only backend that can produce arm64-v8a; Mono cannot,
+  #           Unity just silently ships armeabi-v7a or fails with "Target architecture
+  #           not specified", see PROGRESS.md run 46749490899)
+  # armv7  => Mono + ARMv7
+  ANDROID_ARCH: arm64
+  # -------------------------------------------------------------------------
+  UNITY_ALLOW_SECURITY_ALERT: "1"
+  # ---- M4 texture pass ---------------------------------------------------
+  # AssetRipper exports PC import settings (uncompressed, up to 4K, no mipmaps), which is
+  # why the first APK was 2.78 GB. ETC2 + a 2048 cap + mipmaps cuts that hard while staying
+  # visually close. The time budget keeps the build the priority: whatever is not converted
+  # simply stays as it was.
+  TEXTURE_MAX_SIZE: "2048"
+  TEXTURE_BUDGET_SECONDS: "1800"
+  # Content switches. The original game deploys immediately - no routing wait - and the
+  # reconstructed build stalls at "Preparing routes...", which means something we changed in
+  # the content is what the generator is choking on. These two switches exist so that claim
+  # can be tested instead of argued: set both to "false" and the exact same code ships with
+  # AssetRipper's assets untouched.
+  TEXTURE_PASS: "false"
+  PNG_PASS: "false"
+  TEXTURE_META_PASS: "false"
+  # Scope-only experiment: other asset passes remain off; the successful run-50 APK is the fallback.
+  SCOPE_SHADER_PASS: "true"
+  EFFECT_SHADER_PASS: "true"
+  HITBLUR_SHADER_PASS: "true"
+  CASING_PREFAB_PASS: "false"
+  # The targeted shader experiments deliberately change the payload; retain fingerprints.
+  FINGERPRINT_REQUIRE_UNCHANGED: "false"
+  PIPELINE_REV: "battle-casing-spawn-suppression-v1"
+
+jobs:
+  apk:
+    name: Reconstruct -> Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Verify Unity credentials (M1 only)
+        if: env.DRY_RUN != 'true'
+        env:
+          HAS_USER: ${{ secrets.UNITY_USERNAME != '' }}
+          HAS_PASS: ${{ secrets.UNITY_PASSWORD != '' }}
+        run: |
+          if [ "$HAS_USER" != "true" ] || [ "$HAS_PASS" != "true" ]; then
+            echo "::error title=Missing Unity secrets::UNITY_USERNAME and/or UNITY_PASSWORD are not set for this repository"
+            exit 1
+          fi
+          echo "::notice title=Unity credentials::present (username+password, same format as Dummywar)"
+
+      # ---- proven Dummywar step, unchanged -------------------------------
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          android: false
+          tool-cache: false
+          swap-storage: true
+
+      # ---- caching ---------------------------------------------------------------
+      # Unity 6 editor *and* its Android module (SDK/NDK/OpenJDK live under
+      # PlaybackEngines/AndroidPlayer) are already cached by unity-setup's
+      # cache-installation: true - a warm install takes ~2 min instead of ~15.
+      # Added here: the reusable tool chain pieces (Gradle dependencies and wrapper,
+      # NuGet packages for the metadata repair tool, Unity's per-user shader cache).
+      # Never cached: credentials, Unity licence files, APKs and the 9 GB exported
+      # asset tree (it exceeds the 10 GB repository cache budget and would evict the
+      # Unity install, which is the single most valuable entry).
+      - name: Restore toolchain caches (Gradle, NuGet, Unity user cache)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            ~/.nuget/packages
+            ~/.cache/unity3d
+          key: toolchain-${{ runner.os }}-${{ env.UNITY_VERSION }}-v1-${{ github.run_id }}
+          restore-keys: |
+            toolchain-${{ runner.os }}-${{ env.UNITY_VERSION }}-v1-
+
+      - name: Restore AssetRipper download cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/assetripper
+          key: assetripper-linux-x64-2.0.0
+
+      - name: Install rclone & fetch original archive (READ ONLY)
+        env:
+          RCLONE_CONF_SECRET: ${{ secrets.GDRIVE_RCLONE_CONF }}
+        run: |
+          set -o pipefail
+          mkdir -p /tmp/diag
+          LOG=/tmp/diag/step-rclone.log
+          exec > >(tee -a "$LOG") 2>&1
+
+          echo "== environment =="
+          for t in curl wget unzip sudo apt-get rclone; do
+            printf '%-8s -> %s\n' "$t" "$(command -v $t || echo MISSING)"
+          done
+          df -h / | tail -n 2
+          echo "curl reachability: $(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 https://rclone.org/install.sh || echo FAILED)"
+
+          echo "== install rclone =="
+          if ! command -v rclone >/dev/null; then
+            curl -sSL --max-time 120 https://rclone.org/install.sh -o /tmp/rclone-install.sh || echo "installer download failed"
+            [ -s /tmp/rclone-install.sh ] && sudo bash /tmp/rclone-install.sh || echo "installer exited $?"
+          fi
+          if ! command -v rclone >/dev/null; then
+            echo "::warning::rclone.org installer did not provide rclone - using the direct release zip"
+            command -v unzip >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq unzip; }
+            cd /tmp
+            curl -sSLO --max-time 180 https://downloads.rclone.org/rclone-current-linux-amd64.zip
+            unzip -oq rclone-current-linux-amd64.zip
+            sudo install -m 755 /tmp/rclone-*-linux-amd64/rclone /usr/local/bin/rclone
+          fi
+          command -v rclone >/dev/null || { echo "::error::rclone could not be installed"; tail -n 20 "$LOG"; exit 1; }
+          rclone version | head -2
+
+          echo "== configure remote (read only) =="
+          mkdir -p ~/.config/rclone
+          printf "%s\n" "$RCLONE_CONF_SECRET" > ~/.config/rclone/rclone.conf
+          chmod 600 ~/.config/rclone/rclone.conf
+          echo "config bytes: $(wc -c < ~/.config/rclone/rclone.conf)"
+          echo "remote sections: $(grep -c '^\[' ~/.config/rclone/rclone.conf || true)"
+          if ! grep -q '^\[gdrive\]' ~/.config/rclone/rclone.conf; then
+            echo "::error::secret GDRIVE_RCLONE_CONF is empty or has no [gdrive] section"
+            exit 1
+          fi
+
+          echo "== probe drive & download =="
+          rclone lsf gdrive: --max-depth 1 | head -20 || true
+          mkdir -p "$RUNNER_TEMP/cw"
+          rclone copy "gdrive:chickenwar-win-64.zip" "$RUNNER_TEMP/cw/" --progress --retries 3 --low-level-retries 10
+          ls -lh "$RUNNER_TEMP/cw/chickenwar-win-64.zip"
+          df -h /
+
+      - name: Extract & drop the archive
+        run: |
+          unzip -q -o "$RUNNER_TEMP/cw/chickenwar-win-64.zip" -d "$RUNNER_TEMP/cw_extracted"
+          rm -f "$RUNNER_TEMP/cw/chickenwar-win-64.zip"
+          df -h /
+
+      - name: Set up .NET 8 + ilspycmd (readable sources for M3)
+        env:
+          DOTNET_ROLL_FORWARD: Major
+        run: |
+          curl -sSL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 8.0
+          export DOTNET_ROOT="$HOME/.dotnet" PATH="$HOME/.dotnet:$HOME/.dotnet/tools:$PATH"
+          dotnet tool install -g ilspycmd --version 8.2.0.7535
+          ilspycmd -p -r "$RUNNER_TEMP/cw_extracted/Chickenwar_Data/Managed" \
+            -o "$RUNNER_TEMP/cw_decompiled" \
+            "$RUNNER_TEMP/cw_extracted/Chickenwar_Data/Managed/Assembly-CSharp.dll"
+          echo "decompiled .cs files: $(find "$RUNNER_TEMP/cw_decompiled" -name '*.cs' | wc -l)"
+
+      - name: Find the deployment gate in the game's own code (M3)
+        run: |
+          set +e
+          python3 tools/android/find_deploy_gate.py \
+            "$RUNNER_TEMP/cw_decompiled" "$RUNNER_TEMP/cw_extracted/Chickenwar_Data/Managed" \
+            "$PROJECT_PATH" 2>&1 | tee /tmp/diag/deploy_gate.log | head -80
+          GATE=$( (grep -m1 '^=== GATE at' /tmp/diag/deploy_gate.log || true) | cut -c1-200)
+          NAV=$( (grep -m1 '^NAVMESH' /tmp/diag/deploy_gate.log || true) | cut -c1-300)
+          NAVD=$( (grep -m1 '^NAVMESH DATA' /tmp/diag/deploy_gate.log || true) | cut -c1-300)
+          echo "::notice title=Deploy gate::${GATE:-not found} ${NAV} ${NAVD}"
+          set -e
+
+      - name: Download AssetRipper
+        env:
+          GH_TOKEN_FOR_API: ${{ github.token }}
+        run: |
+          set -o pipefail
+          mkdir -p /tmp/AssetRipper
+          AR_URL=""
+          for attempt in 1 2 3; do
+            AR_URL=$(curl -sS --max-time 60 \
+              -H "Authorization: Bearer $GH_TOKEN_FOR_API" \
+              -H "Accept: application/vnd.github+json" \
+              https://api.github.com/repos/AssetRipper/AssetRipper/releases/latest \
+              | python3 -c "import sys,json;d=json.load(sys.stdin);print(next(a['browser_download_url'] for a in d.get('assets',[]) if 'linux_x64' in a['name'].lower() and a['name'].endswith('.tar.xz')))" 2>/dev/null)
+            [ -n "$AR_URL" ] && break
+            echo "attempt $attempt: release lookup failed, retrying"
+            sleep 15
+          done
+          if [ -z "$AR_URL" ]; then
+            TAG=$(curl -sSI --max-time 60 https://github.com/AssetRipper/AssetRipper/releases/latest \
+              | tr -d '\r' | awk -F'/tag/' 'tolower($1) ~ /location/ {print $2}' | head -n 1)
+            echo "::warning title=AssetRipper API::falling back to release tag '$TAG'"
+            [ -n "$TAG" ] && AR_URL="https://github.com/AssetRipper/AssetRipper/releases/download/$TAG/AssetRipper_linux_x64.tar.xz"
+          fi
+          if [ -z "$AR_URL" ]; then
+            echo "::error title=AssetRipper download::could not resolve a release asset URL"
+            exit 1
+          fi
+          AR_CACHE="$HOME/.cache/assetripper/AssetRipper_linux_x64.tar.xz"
+          if [ -s "$AR_CACHE" ]; then
+            echo "using cached $AR_CACHE ($(stat -c%s "$AR_CACHE") bytes) instead of downloading"
+            cp "$AR_CACHE" /tmp/assetripper.tar.xz
+          else
+            echo "downloading $AR_URL"
+            curl -sSLf --retry 3 --retry-delay 10 "$AR_URL" -o /tmp/assetripper.tar.xz || { echo "::error title=AssetRipper download::curl failed for $AR_URL"; exit 1; }
+            mkdir -p "$(dirname "$AR_CACHE")"
+            cp /tmp/assetripper.tar.xz "$AR_CACHE" || true
+          fi
+          tar -xf /tmp/assetripper.tar.xz -C /tmp/AssetRipper || { echo "::error title=AssetRipper download::tar extraction failed"; exit 1; }
+          AR_BIN=$(find /tmp/AssetRipper -type f -name "AssetRipper*" ! -name "*.dll" ! -name "*.so" ! -name "*.json" | head -n 1)
+          [ -n "$AR_BIN" ] || { echo "::error title=AssetRipper download::no binary in the archive"; exit 1; }
+          chmod +x "$AR_BIN"
+          echo "::notice title=AssetRipper::$AR_BIN from $AR_URL"
+          echo "AR_BIN=$AR_BIN" >> "$GITHUB_ENV"
+
+      - name: Configure AssetRipper to keep the game code as DLLs
+        run: |
+          # AssetRipper reads `AssetRipper.Settings.json` from its own directory.
+          # ScriptExportMode 3 = DllExportWithoutRenaming: the ORIGINAL
+          # Assembly-CSharp*.dll are copied into Assets/Plugins and every
+          # MonoBehaviour reference in the scenes keeps pointing inside them
+          # ({fileID: MD4(ns+class), guid: MD5(assembly file name)}, which is how
+          # Unity resolves scripts in precompiled assemblies).
+          #
+          # The default Hybrid mode (run 46680745755) decompiles the obfuscated
+          # game code into 2+ GB of .cs with thousands of unmendable CS0246
+          # errors, so the project can never compile that way.
+          AR_DIR=$(dirname "$AR_BIN")
+          cat > "$AR_DIR/AssetRipper.Settings.json" <<'JSON'
+          {
+            "Import": {},
+            "Processing": {},
+            "Export": { "ScriptExportMode": 3 }
+          }
+          JSON
+          cat "$AR_DIR/AssetRipper.Settings.json"
+
+      - name: AssetRipper export (synchronous; verified by HTTP status + log sentinels)
+        run: |
+          set -o pipefail
+          rm -rf "$PROJECT_PATH"; mkdir -p "$PROJECT_PATH"
+          "$AR_BIN" --headless --port 5000 --log --log-path /tmp/assetripper.log &
+          AR_PID=$!
+          trap 'kill "$AR_PID" 2>/dev/null || true' EXIT
+
+          READY=""
+          for i in $(seq 1 120); do
+            READY=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 http://127.0.0.1:5000/ || true)
+            [ "$READY" = "200" ] && break
+            sleep 1
+          done
+          [ "$READY" = "200" ] || { echo "ERROR: AssetRipper server never came up" >&2; exit 1; }
+
+          LOAD=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 3600 \
+            -X POST "http://127.0.0.1:5000/LoadFolder" -d "path=$RUNNER_TEMP/cw_extracted")
+          [ "$LOAD" = "302" ] || { echo "ERROR: LoadFolder HTTP $LOAD" >&2; tail -n 80 /tmp/assetripper.log >&2; exit 1; }
+          grep -q "Finished processing assets" /tmp/assetripper.log || { echo "ERROR: game data was not processed" >&2; exit 1; }
+
+          CODE=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 7200 \
+            -X POST "http://127.0.0.1:5000/Export/UnityProject" -d "path=$PWD/$PROJECT_PATH")
+          echo "Export -> HTTP $CODE"
+          case "$CODE" in 302|200) ;; *) echo "ERROR: export HTTP $CODE" >&2; exit 1 ;; esac
+          grep -q "Finished post-export" /tmp/assetripper.log || { echo "ERROR: export did not complete" >&2; exit 1; }
+
+          kill "$AR_PID" 2>/dev/null || true; trap - EXIT
+          EXP="$PWD/$PROJECT_PATH/ExportedProject"
+          if [ -d "$EXP" ]; then shopt -s dotglob; mv "$EXP"/* "$PWD/$PROJECT_PATH"/; rmdir "$EXP"; fi
+
+      - name: Restore the pristine game assemblies from the archive
+        run: |
+          # AssetRipper round-trips every assembly through AsmResolver. The bytes that
+          # actually ran on Windows are still in Chickenwar_Data/Managed, so put those
+          # back (same file names, same GUIDs) and log whether the exporter changed them.
+          MANAGED="$RUNNER_TEMP/cw_extracted/Chickenwar_Data/Managed"
+          PLUGINS="$PROJECT_PATH/Assets/Plugins"
+          mkdir -p /tmp/diag
+          restored=0
+          for src in "$MANAGED"/*.dll; do
+            [ -f "$src" ] || continue
+            base=$(basename "$src")
+            dst="$PLUGINS/$base"
+            [ -f "$dst" ] || continue
+            before=$(md5sum "$dst" | cut -d' ' -f1)
+            after=$(md5sum "$src" | cut -d' ' -f1)
+            if [ "$before" = "$after" ]; then
+              echo "  identical  $base"
+            else
+              echo "  exporter changed $base ($before -> $after), restoring the archive copy"
+              cp -f "$src" "$dst"
+              restored=$((restored+1))
+            fi
+          done | tee /tmp/diag/pristine.log
+          echo "::notice title=Pristine assemblies::$(grep -c 'exporter changed' /tmp/diag/pristine.log || true) of $(ls "$MANAGED"/*.dll 2>/dev/null | wc -l) plugin assemblies differed from the archive and were restored"
+
+      - name: Rename Unity-reserved plugin identities (Assembly-CSharp -> Assembly_CSharp)
+        run: |
+          mkdir -p /tmp/diag
+          python3 tools/rename_plugins.py "$PROJECT_PATH/Assets/Plugins" 2>&1 | tee /tmp/diag/rename_plugins.log
+          grep -q 'Assembly-CSharp' /tmp/diag/rename_plugins.log 2>/dev/null \
+            && echo "::warning title=rename_plugins::reserved name still mentioned in the log"
+          ls -la "$PROJECT_PATH/Assets/Plugins" 2>/dev/null | head -40 || true
+
+      - name: Verify reconstruction, inventory & disk (M0 gate)
+        run: |
+          test -f "$PROJECT_PATH/ProjectSettings/ProjectVersion.txt" || { echo "ERROR: no ProjectVersion.txt" >&2; exit 1; }
+          DETECTED=$(grep '^m_EditorVersion:' "$PROJECT_PATH/ProjectSettings/ProjectVersion.txt" | awk '{print $2}')
+          echo "ProjectVersion=$DETECTED (expected $UNITY_VERSION)"
+          [ "$DETECTED" = "$UNITY_VERSION" ] || { echo "ERROR: editor version mismatch - update env.UNITY_VERSION" >&2; exit 1; }
+
+          FILES=$(find "$PROJECT_PATH" -type f | wc -l)
+          SCENES=$(find "$PROJECT_PATH" -name '*.unity' | wc -l)
+          SIZE=$(du -sh "$PROJECT_PATH" | cut -f1)
+          echo "files=$FILES scenes=$SCENES size=$SIZE"
+          find "$PROJECT_PATH" -name '*.unity' -printf '%s %P\n' | sort -rn
+          find "$PROJECT_PATH" -type f -printf '%s %P\n' | sort -rn | head -15
+          [ "$SCENES" -ge 5 ] || { echo "ERROR: expected >=5 scenes, got $SCENES" >&2; exit 1; }
+          [ "$FILES" -ge 200 ] || { echo "ERROR: export looks truncated ($FILES files)" >&2; exit 1; }
+
+          rm -rf "$RUNNER_TEMP/cw_extracted" /tmp/AssetRipper /tmp/assetripper.tar.xz
+          df -h /
+          echo "== managed plugins (game code as DLLs) =="
+          find "$PROJECT_PATH/Assets/Plugins" -maxdepth 1 -name '*.dll' -printf '%f %s bytes\n' 2>/dev/null | head -30 || true
+          DLLS=$(find "$PROJECT_PATH/Assets/Plugins" -maxdepth 1 -name '*.dll' 2>/dev/null | wc -l)
+          echo "plugin dll count: $DLLS"
+          if grep -q 'ScriptExportMode: DllExportWithoutRenaming' /tmp/assetripper.log; then
+            echo "::notice title=ScriptExportMode::DllExportWithoutRenaming - original game assemblies kept as plugins"
+          else
+            echo "::error title=ScriptExportMode::$(grep -m1 'ScriptExportMode' /tmp/assetripper.log || echo 'not logged')"
+            echo "ERROR: AssetRipper did not use the DLL script export mode" >&2
+            exit 1
+          fi
+          if [ -d "$PROJECT_PATH/Assets/Scripts/Assembly-CSharp" ]; then
+            echo "::error title=Decompiled scripts present::DLL export did not take effect - the project cannot compile"
+            exit 1
+          fi
+          [ "$DLLS" -ge 1 ] || { echo "::error::no managed plugin DLLs in Assets/Plugins"; exit 1; }
+
+          FREE_KB=$(df -Pk / | awk 'NR==2{print $4}')
+          echo "::notice title=M0 export::scenes=$SCENES files=$FILES size=$SIZE free_after_reclaim=$((FREE_KB/1024))MB arch=$ANDROID_ARCH"
+          find "$PROJECT_PATH" -name '*.unity' -printf '::notice title=Scene %f::%s bytes\n' | head -10
+          {
+            echo "## M0 reconstruction report"
+            echo ""
+            echo "| check | value |"
+            echo "|---|---|"
+            echo "| ProjectVersion | \`$DETECTED\` |"
+            echo "| Scenes | $SCENES |"
+            echo "| Files | $FILES |"
+            echo "| Project size | $SIZE |"
+            echo "| Planned arch | \`$ANDROID_ARCH\` |"
+            echo ""
+            echo '```'
+            df -h /
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Stop here on dry run (M0)
+        if: env.DRY_RUN == 'true'
+        run: |
+          echo "M0 OK: archive -> reconstruction verified. Unity was not installed or run."
+          echo "### M0 PASSED - reconstruction + disk verified" >> "$GITHUB_STEP_SUMMARY"
+
+      # ---- proven Dummywar step (only cache-installation added) ----------
+      - name: Locate the deploy label after export (M3)
+        run: |
+          set +e
+          python3 tools/android/find_deploy_gate.py \
+            "$RUNNER_TEMP/cw_decompiled" "$RUNNER_TEMP/cw_extracted/Chickenwar_Data/Managed" \
+            "$PROJECT_PATH" "$RUNNER_TEMP/cw_extracted" 2>&1 | tee /tmp/diag/deploy_gate2.log | tail -n 60
+          GATE2=$( (grep -m1 '^GATE: ' /tmp/diag/deploy_gate2.log || true) | cut -c1-300)
+          NAVD2=$( (grep -m1 '^NAVMESH DATA' /tmp/diag/deploy_gate2.log || true) | cut -c1-300)
+          echo "::notice title=Deploy label::${GATE2:-none} ${NAVD2}"
+          if command -v rclone >/dev/null 2>&1; then
+            rclone copy /tmp/diag/deploy_gate2.log \
+              "gdrive:chickenwar-logs/run-${{ github.run_number }}" --max-size 20M --retries 2 2>&1 | tail -3 || true
+          fi
+          set -e
+
+      - name: Trace the deploy label to its owner (M3)
+        run: |
+          set +e
+          python3 tools/android/find_deploy_controller.py "$RUNNER_TEMP/cw_decompiled" "$PROJECT_PATH" \
+            --limit 6 > /tmp/diag/deploy_controller.log 2>&1
+          wc -l /tmp/diag/deploy_controller.log
+          head -40 /tmp/diag/deploy_controller.log
+          python3 - > /tmp/diag/trace_cmds.txt <<'CHUNKS'
+          log = open('/tmp/diag/deploy_controller.log', errors='replace').read()
+          chunk = 1400
+          for index in range(0, min(len(log), chunk * 4), chunk):
+              piece = log[index:index + chunk].replace('%', '%25').replace('\r', '').replace('\n', '%0A')
+              print(f"::notice title=Deploy trace {index // chunk + 1}::{piece}")
+          CHUNKS
+          cat /tmp/diag/trace_cmds.txt
+          # Run 47220872619's runner died during the build, so every later step - including
+          # the one that uploads diagnostics - never ran and the trace was lost. Anything we
+          # learn early is pushed to Drive the moment it exists, not at the end of the job.
+          if command -v rclone >/dev/null 2>&1; then
+            rclone copy /tmp/diag/deploy_controller.log \
+              "gdrive:chickenwar-logs/run-${{ github.run_number }}" --max-size 20M --retries 2 2>&1 | tail -3 || true
+          fi
+          set -e
+
+      - name: Install Unity and Android support
+        if: env.DRY_RUN != 'true'
+        id: unity
+        uses: buildalon/unity-setup@v3
+        with:
+          # The project is generated at runtime and AssetRipper only writes
+          # `m_EditorVersion:`; unity-setup's parser demands
+          # `m_EditorVersionWithRevision: <v> (<changeset>)` and throws
+          # "No version match found!" (run 46678872141). "None" skips the file
+          # search so unity-version is authoritative - we verify the exported
+          # ProjectVersion ourselves in the M0 gate.
+          version-file: None
+          unity-version: ${{ env.UNITY_VERSION }}
+          build-targets: Android
+          allow-security-alert: true
+          cache-installation: true
+
+      - name: Report Unity install
+        if: env.DRY_RUN != 'true'
+        run: |
+          echo "UNITY_EDITOR_PATH=$UNITY_EDITOR_PATH"
+          echo "::notice title=Unity installed::$UNITY_EDITOR_PATH"
+          df -h / | tail -n 2
+
+      # ---- proven Dummywar step, unchanged -------------------------------
+      - name: Ensure Linux Unity runtime libs
+        if: env.DRY_RUN != 'true'
+        shell: bash
+        run: |
+          sudo apt-get -o Acquire::Retries=5 update
+          packages=(libgl1 libglu1-mesa libxml2 libnss3 libnspr4
+          libgbm1 libxss1 libxtst6 libxrandr2 libxcursor1 libxi6 libxcomposite1
+          libxdamage1 libxfixes3 libpango-1.0-0 libcairo2 ca-certificates)
+          # Newer Ubuntu releases renamed these packages to *t64, Asking for the
+          # old names can pull incompatible Jammy packages from Unity's apt source.
+          for package in libgtk-3-0 libatk1.0-0 libatk-bridge2.0-0 libasound2; do
+            if apt-cache show "${package}t64" >/dev/null 2>&1; then
+              packages+=("${package}t64")
+            else
+              packages+=("$package")
+            fi
+          done
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends "${packages[@]}"
+          test -x "$UNITY_EDITOR_PATH" || { echo "ERROR: UNITY_EDITOR_PATH not set/executable" >&2; exit 1; }
+          dependencies="$(ldd "$UNITY_EDITOR_PATH")"
+          printf '%s\n' "$dependencies"
+          if grep -F 'not found' <<< "$dependencies"; then
+            echo 'Unity Editor has missing shared libraries.' >&2
+            exit 1
+          fi
+
+      # ---- proven Dummywar step, same credential format ------------------
+      - name: Activate Unity Personal
+        if: env.DRY_RUN != 'true'
+        uses: buildalon/activate-unity-license@v3
+        with:
+          license: personal
+          username: ${{ secrets.UNITY_USERNAME }}
+          password: ${{ secrets.UNITY_PASSWORD }}
+
+      - name: Add Android build entry point
+        if: env.DRY_RUN != 'true'
+        run: |
+          mkdir -p "$PROJECT_PATH/Assets/Editor"
+          cat > "$PROJECT_PATH/Assets/Editor/AndroidBuild.cs" <<'CS'
+          using System;
+          using System.IO;
+          using System.Linq;
+          using UnityEditor;
+          using UnityEditor.Build;
+          using UnityEditor.Build.Reporting;
+          using UnityEngine;
+          using UnityEngine.Rendering;
+
+          public static class AndroidBuild
+          {
+              public static void Build()
+              {
+                  try
+                  {
+                      string projectRoot = Directory.GetParent(Application.dataPath).FullName;
+                      string arch = (Environment.GetEnvironmentVariable("ANDROID_ARCH") ?? "armv7").Trim().ToLowerInvariant();
+
+                      PlayerSettings.SetApplicationIdentifier(BuildTargetGroup.Android, "com.daniel24kf.chickenwar");
+                      PlayerSettings.productName = "CHICKENWAR";
+                      PlayerSettings.companyName = "Daniel24KF";
+
+                      bool il2cpp = arch != "mono64" && arch != "armv7";
+                      PlayerSettings.SetScriptingBackend(NamedBuildTarget.Android,
+                          il2cpp ? ScriptingImplementation.IL2CPP : ScriptingImplementation.Mono2x);
+                      PlayerSettings.Android.targetArchitectures =
+                          arch == "armv7" ? AndroidArchitecture.ARMv7 : AndroidArchitecture.ARM64;
+                      if (il2cpp)
+                      {
+                          PlayerSettings.stripEngineCode = true;
+                          // Release C++ for the device: the difference between a Debug and a
+                          // Release IL2CPP build on a phone is large and costs nothing.
+                          PlayerSettings.SetIl2CppCompilerConfiguration(
+                              NamedBuildTarget.Android, Il2CppCompilerConfiguration.Release);
+                      }
+
+                      // Skinning on the GPU instead of the CPU: the vegetation-heavy scenes
+                      // are exactly where the main thread would otherwise stall.
+                      PlayerSettings.gpuSkinning = true;
+
+                      // GLES3 only: Vulkan support doubles the shader variants that have to be
+                      // compiled and the shader compiler is what crashed the editor in run
+                      // 46694440896 (SIGSEGV after ~54 min of building).
+                      PlayerSettings.SetUseDefaultGraphicsAPIs(BuildTarget.Android, false);
+                      PlayerSettings.SetGraphicsAPIs(BuildTarget.Android, new[] { GraphicsDeviceType.OpenGLES3 });
+                      // Gradle refuses to configure :launcher with
+                      // "android.defaultConfig.versionCode is set to 0, but it should be a
+                      // positive integer" (run 46867182345) - AssetRipper's exported
+                      // ProjectSettings carry no bundle version at all.
+                      // Landscape only. The screenshot showed the game rendering as a
+                      // letterboxed strip in the middle of a portrait screen: this is a
+                      // desktop FPS whose camera is composed for a wide frame, so portrait
+                      // wastes two thirds of the display and shrinks every control.
+                      PlayerSettings.defaultInterfaceOrientation = UIOrientation.LandscapeLeft;
+                      PlayerSettings.allowedAutorotateToPortrait = false;
+                      PlayerSettings.allowedAutorotateToPortraitUpsideDown = false;
+                      PlayerSettings.allowedAutorotateToLandscapeLeft = true;
+                      PlayerSettings.allowedAutorotateToLandscapeRight = true;
+
+                      PlayerSettings.bundleVersion = "1.0.0";
+                      PlayerSettings.Android.bundleVersionCode = 1;
+                      PlayerSettings.Android.minSdkVersion = AndroidSdkVersions.AndroidApiLevel24;
+                      PlayerSettings.Android.targetSdkVersion = AndroidSdkVersions.AndroidApiLevelAuto;
+                      PlayerSettings.Android.forceInternetPermission = true;
+                      PlayerSettings.Android.forceSDCardPermission = true;
+                      EditorUserBuildSettings.buildAppBundle = false;
+                      Debug.Log($"Target arch={arch} backend={PlayerSettings.GetScriptingBackend(NamedBuildTarget.Android)}");
+
+                      // M4: Android texture import pass. Bounded by a time budget so the
+                      // build always wins over an unfinished reimport.
+                      int maxSize = 2048;
+                      int budget = 1800;
+                      int.TryParse(Environment.GetEnvironmentVariable("TEXTURE_MAX_SIZE"), out maxSize);
+                      int.TryParse(Environment.GetEnvironmentVariable("TEXTURE_BUDGET_SECONDS"), out budget);
+                      if (maxSize <= 0) { maxSize = 2048; }
+                      if (budget <= 0) { budget = 1800; }
+                      if (Environment.GetEnvironmentVariable("TEXTURE_PASS") == "false")
+                      {
+                          Debug.Log("TEXTURES: pass disabled (TEXTURE_PASS=false)");
+                      }
+                      else
+                      {
+                          TextureOptimizer.Optimize(maxSize, budget);
+                          AssetDatabase.SaveAssets();
+                      }
+
+                      string[] scenes = AssetDatabase.FindAssets("t:Scene", new[] { "Assets/scenes" })
+                          .Select(AssetDatabase.GUIDToAssetPath)
+                          .Where(p => p.EndsWith(".unity"))
+                          .OrderBy(p => p.Contains("MainMenu") ? 0 : 1)
+                          .ThenBy(p => p)
+                          .ToArray();
+                      Debug.Log("Build scenes: " + string.Join(", ", scenes));
+
+                      string outputDir = Path.Combine(projectRoot, "build", "Android");
+                      Directory.CreateDirectory(outputDir);
+                      string outputPath = Path.Combine(outputDir, "Chickenwar.apk");
+
+                      BuildReport report = BuildPipeline.BuildPlayer(
+                          scenes, outputPath, BuildTarget.Android, BuildOptions.None);
+
+                      Debug.Log($"BUILD RESULT: {report.summary.result} size={report.summary.totalSize} path={outputPath}");
+                      if (report.summary.result != BuildResult.Succeeded)
+                      {
+                          Debug.LogError("BUILD FAILED: " + report.summary.result);
+                          EditorApplication.Exit(1);
+                      }
+                  }
+                  catch (Exception exception)
+                  {
+                      Debug.LogError("BUILD EXCEPTION: " + exception);
+                      EditorApplication.Exit(1);
+                  }
+              }
+          }
+          CS
+          wc -l "$PROJECT_PATH/Assets/Editor/AndroidBuild.cs"
+
+          # The reconstructed game payload is larger than 4 GB, so Gradle's default zip
+          # settings are not enough: `:unityLibrary:bundleReleaseLocalLintAar` fails with
+          # "Archive's size exceeds the limit of 4GByte" (run 46881768202). Unity generates
+          # the Gradle project during BuildPlayer, so the only reliable moment to patch it is
+          # the IPostGenerateGradleAndroidProject callback, which runs after generation and
+          # before Gradle is invoked.
+          cat > "$PROJECT_PATH/Assets/Editor/GradleZip64.cs" <<'CS'
+          using System.IO;
+          using UnityEditor.Android;
+          using UnityEngine;
+
+          public class GradleZip64 : IPostGenerateGradleAndroidProject
+          {
+              public int callbackOrder
+              {
+                  get { return 1; }
+              }
+
+              public void OnPostGenerateGradleAndroidProject(string path)
+              {
+                  string root = path;
+                  for (int guard = 0; guard < 8 && root != null; guard++)
+                  {
+                      if (File.Exists(Path.Combine(root, "settings.gradle")) ||
+                          File.Exists(Path.Combine(root, "settings.gradle.kts")))
+                      {
+                          break;
+                      }
+
+                      root = Path.GetDirectoryName(root);
+                  }
+
+                  if (string.IsNullOrEmpty(root))
+                  {
+                      Debug.LogWarning("GradleZip64: could not find the generated Gradle root from " + path);
+                      return;
+                  }
+
+                  string buildFile = Path.Combine(root, "build.gradle");
+                  string properties = Path.Combine(root, "gradle.properties");
+                  const string snippet = "\nallprojects {\n    tasks.withType(Zip).configureEach {\n        zip64 = true\n    }\n}\n";
+
+                  if (File.Exists(buildFile))
+                  {
+                      string text = File.ReadAllText(buildFile);
+                      if (text.Contains("zip64"))
+                      {
+                          Debug.Log("GradleZip64: zip64 already present in " + buildFile);
+                      }
+                      else
+                      {
+                          File.AppendAllText(buildFile, snippet);
+                          Debug.Log("GradleZip64: appended zip64 to " + buildFile);
+                      }
+                  }
+                  else
+                  {
+                      Debug.LogWarning("GradleZip64: no build.gradle at " + buildFile);
+                  }
+
+                  if (File.Exists(properties) && !File.ReadAllText(properties).Contains("org.gradle.jvmargs"))
+                  {
+                      File.AppendAllText(properties, "\norg.gradle.jvmargs=-Xmx4096m -XX:MaxMetaspaceSize=1024m\n");
+                  }
+              }
+          }
+          CS
+          wc -l "$PROJECT_PATH/Assets/Editor/GradleZip64.cs"
+
+      - name: Add touch controls (M3)
+        if: env.DRY_RUN != 'true'
+        run: |
+          # The game reads Keyboard.current / Mouse.current directly (BCKeyInput). Both are
+          # null on a phone, which is why the APK launched but answered no touches. The
+          # overlay creates virtual devices and drives them from the touchscreen, so no game
+          # assembly has to be rewritten.
+          mkdir -p "$PROJECT_PATH/Assets/TouchControls"
+          cp tools/touchcontrols/ChickenwarTouchControls.cs "$PROJECT_PATH/Assets/TouchControls/"
+          mkdir -p "$PROJECT_PATH/Assets/Editor"
+          cp tools/android/TextureOptimizer.cs "$PROJECT_PATH/Assets/Editor/"
+          grep -c "class TextureOptimizer" "$PROJECT_PATH/Assets/Editor/TextureOptimizer.cs"
+          grep -c "class ChickenwarTouchControls" "$PROJECT_PATH/Assets/TouchControls/ChickenwarTouchControls.cs"
+          echo "::notice title=Touch controls::overlay staged (virtual Keyboard+Mouse, left stick + look + 9 buttons)"
+
+      - name: Repair illegal type references (UnityLinker blocker)
+        if: env.DRY_RUN != 'true'
+        run: |
+          mkdir -p /tmp/diag
+          set +e
+          cp tools/asmfix/AsmFix.csproj.txt tools/asmfix/AsmFix.csproj
+          export DOTNET_ROOT="$HOME/.dotnet" PATH="$HOME/.dotnet:$HOME/.dotnet/tools:$PATH"
+          MANAGED_DIR="$(dirname "$UNITY_EDITOR_PATH")/Data/Managed"
+          dotnet run --project tools/asmfix -c Release -- \
+            "$PROJECT_PATH/Assets/Plugins" "$MANAGED_DIR" "$MANAGED_DIR/UnityEngine" \
+            > /tmp/diag/asmfix.log 2>&1
+          rc=$?
+          # AsmFix renames everything it can reach, collision-safely. The raw heap pass runs
+          # afterwards, purely as a net for names Cecil cannot see; after AsmFix it is a
+          # no-op, which is exactly what we want (a raw pass cannot deduplicate).
+          python3 tools/strheap_fix.py "$PROJECT_PATH/Assets/Plugins" > /tmp/diag/strheap.log 2>&1 || true
+          grep -E "^strheap_fix:" /tmp/diag/strheap.log || true
+          set -e
+          echo "--- AsmFix output (first 40 lines) ---"
+          head -n 40 /tmp/diag/asmfix.log || true
+          echo "--- AsmFix output (last 10 lines) ---"
+          tail -n 10 /tmp/diag/asmfix.log || true
+          if [ $rc -ne 0 ]; then
+            echo "::warning title=AsmFix::tool failed (rc=$rc): $(tail -n 4 /tmp/diag/asmfix.log | tr '\n' ' ' | cut -c1-600)"
+          else
+            echo "::notice title=AsmFix::$(grep '^AsmFix: sanitized' /tmp/diag/asmfix.log || echo 'no summary line')"
+          fi
+
+      - name: Park Unity's exported built-in shader copies (shader compiler crash)
+        if: env.DRY_RUN != 'true'
+        run: |
+          # AssetRipper copies Unity's whole built-in resource set into the project.
+          # Compiling those hundreds of engine shaders for GLES3 is what kills the
+          # editor (SIGSEGV in BuildPipeline, runs 46694440896 and 46707897459, both
+          # while the shader compiler worked on DefaultResourcesExtra/TextCore).
+          # They are duplicates of engine built-ins, so they are parked out of the
+          # import path instead of being destroyed.
+          mkdir -p "$RUNNER_TEMP/parked"
+          for d in DefaultResourcesExtra DefaultResources; do
+            if [ -d "$PROJECT_PATH/Assets/$d" ]; then
+              sudo cp -a "$PROJECT_PATH/Assets/$d" "$RUNNER_TEMP/parked/$d" 2>/dev/null || true
+              echo "parking Assets/$d ($(du -sh "$PROJECT_PATH/Assets/$d" | cut -f1), $(find "$PROJECT_PATH/Assets/$d" -name '*.shader' | wc -l) shaders)"
+              rm -rf "$PROJECT_PATH/Assets/$d"
+            fi
+          done
+          echo "shaders left in the project: $(find "$PROJECT_PATH/Assets" -name '*.shader' | wc -l)"
+          echo "::notice title=Shaders in project::$(find "$PROJECT_PATH/Assets" -name '*.shader' | wc -l) .shader files remain after parking AssetRipper's copied built-ins"
+          find "$PROJECT_PATH/Assets" -name '*.shader' -printf '%P\n' | head -40
+
+      - name: Strip PC-only native plugin folders
+        if: env.DRY_RUN != 'true'
+        run: |
+          find "$PROJECT_PATH/Assets" -type d \( -iname x86 -o -iname x86_64 -o -iname windows -o -iname win64 \) -print -exec rm -rf {} + 2>/dev/null || true
+          echo "remaining native plugin files:"
+          find "$PROJECT_PATH/Assets" -type f \( -name '*.dll' -path '*Plugins*' \) -printf '%P\n' | head -40
+
+      # ---- proven Dummywar build command, new -executeMethod ------------
+      - name: Add swap (Unity shader compilation is memory hungry)
+        if: env.DRY_RUN != 'true'
+        run: |
+          set +e
+          free -h
+          sudo swapoff /swapfile 2>/dev/null
+          sudo rm -f /swapfile
+          sudo fallocate -l 16G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=16384
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+          df -h /
+
+      - name: Restore Unity project caches (shader cache, script assemblies)
+        if: env.DRY_RUN != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          # Unity's shader cache is the expensive thing to rebuild: 74 shaders have to be
+          # compiled for GLES3 every run. It is keyed on editor version + target
+          # architecture, never on our own workflow file, so the entry survives retries.
+          path: |
+            ${{ env.PROJECT_PATH }}/Library/ShaderCache
+          key: unity-project-${{ runner.os }}-${{ env.UNITY_VERSION }}-${{ env.ANDROID_ARCH }}-v2-${{ github.run_id }}
+          restore-keys: |
+            unity-project-${{ runner.os }}-${{ env.UNITY_VERSION }}-${{ env.ANDROID_ARCH }}-v2-
+
+      - name: Inventory the payload sources (M4)
+        if: env.DRY_RUN != 'true'
+        run: |
+          set +e
+          echo "--- candidate payload sources ---"
+          for dir in "$PROJECT_PATH/Assets/StreamingAssets" "$PROJECT_PATH/StreamingAssets" \
+                     "$PROJECT_PATH/Assets/Resources" "$PROJECT_PATH/Assets"; do
+            [ -d "$dir" ] || continue
+            total=$(du -sm "$dir" 2>/dev/null | cut -f1)
+            count=$(find "$dir" -type f 2>/dev/null | wc -l)
+            echo "$dir  ${total}MB  ${count} files"
+          done
+          for ext in png jpg bundle unity3d bytes resS assets wav ogg mp4; do
+            size=$(find "$PROJECT_PATH/Assets" -name "*.$ext" -type f -printf '%s\n' 2>/dev/null | awk '{t+=$1} END {printf "%d", t/1048576}')
+            count=$(find "$PROJECT_PATH/Assets" -name "*.$ext" -type f 2>/dev/null | wc -l)
+            [ "${count:-0}" -gt 0 ] && echo "  .$ext  ${size}MB  $count files"
+          done
+          python3 tools/android/classify_assets.py "$PROJECT_PATH/Assets" --top 8 2>&1 | tail -n 12 || true
+          # What the textures are, before a single frame is drawn: the payload is 4.8 GB and the
+          # device says it is laggy, so uncompressed artwork at 4K is the first thing to check.
+          python3 tools/android/texture_audit.py "$PROJECT_PATH/Assets" --top 6 2>&1 | tee /tmp/diag/texture_audit.log | tail -n 3 || true
+          grep -m1 '^tex_audit:' /tmp/diag/texture_audit.log | cut -c1-350 | sed 's/^/::notice title=Texture audit::/' || true
+          # Lighting, for the trees: missing lightmaps or unresolved shaders look like "bad
+          # lighting" and cost nothing to fix, unlike the AO and foliage shadows being suggested.
+          python3 tools/android/lighting_audit.py "$PROJECT_PATH/Assets" --project "$PROJECT_PATH" --top 4 2>&1 | tee /tmp/diag/lighting_audit.log | tail -n 3 || true
+          grep -m1 '^light_audit:' /tmp/diag/lighting_audit.log | cut -c1-350 | sed 's/^/::notice title=Lighting audit::/' || true
+          echo "--- end inventory ---"
+          set -e
+
+      - name: Inspect scope candidates and decompiled blit calls (read-only)
+        if: env.DRY_RUN != 'true'
+        run: |
+          mkdir -p /tmp/diag
+          if python3 tools/android/render_evidence.py "$PROJECT_PATH/Assets" "$RUNNER_TEMP/cw_decompiled" > /tmp/diag/render-evidence.log 2>&1; then
+            cat /tmp/diag/render-evidence.log
+            python3 - <<'PY'
+          from pathlib import Path
+          for line in Path('/tmp/diag/render-evidence.log').read_text(encoding='utf-8').splitlines():
+              if line.startswith(('render_evidence:', 'load_evidence:', 'scope_candidate:', 'blit_candidate:', 'load_candidate:')):
+                  text = line[:900].replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+                  print('::notice title=Render evidence::' + text)
+          PY
+            if ! rclone copy /tmp/diag/render-evidence.log "gdrive:chickenwar-logs/run-${{ github.run_number }}" --retries 2; then
+              echo "::warning title=Render evidence::Drive log copy failed; annotations and artifact remain available"
+            fi
+          else
+            cat /tmp/diag/render-evidence.log
+            echo "::warning title=Render evidence::Audit failed; see diagnostics artifact"
+          fi
+
+      - name: Fingerprint assets before passes
+        if: env.DRY_RUN != 'true'
+        run: |
+          set -o pipefail
+          python3 tools/android/payload_fingerprint.py "$PROJECT_PATH/Assets" --stage before --output /tmp/diag/payload-before.json | tee /tmp/diag/payload-before.log
+          sed 's/^/::notice title=Payload fingerprint::/' /tmp/diag/payload-before.log
+
+      - name: Optional scope shader experiment
+        if: env.DRY_RUN != 'true' && env.SCOPE_SHADER_PASS == 'true'
+        run: |
+          if [ "$FINGERPRINT_REQUIRE_UNCHANGED" = "true" ]; then
+            echo "::error title=Scope shader::Baseline unchanged gate is enabled; refusing asset edit"
+            exit 1
+          fi
+          set -o pipefail
+          python3 tools/android/replace_scope_shader.py "$PROJECT_PATH/Assets" --apply | tee /tmp/diag/scope-shader.log
+          sed 's/^/::notice title=Scope shader experiment::/' /tmp/diag/scope-shader.log
+
+      - name: Optional targeted effect shader experiment
+        if: env.DRY_RUN != 'true' && env.EFFECT_SHADER_PASS == 'true'
+        run: |
+          if [ "$FINGERPRINT_REQUIRE_UNCHANGED" = "true" ]; then
+            echo "::error title=Effect shaders::Baseline unchanged gate is enabled; refusing asset edit"
+            exit 1
+          fi
+          set -o pipefail
+          python3 tools/android/replace_effect_shaders.py "$PROJECT_PATH/Assets" --apply | tee /tmp/diag/effect-shader.log
+          sed 's/^/::notice title=Effect shader experiment::/' /tmp/diag/effect-shader.log
+
+      - name: Optional HitBlur two-pass experiment
+        if: env.DRY_RUN != 'true' && env.HITBLUR_SHADER_PASS == 'true'
+        run: |
+          if [ "$FINGERPRINT_REQUIRE_UNCHANGED" = "true" ]; then
+            echo "::error title=HitBlur shader::Baseline unchanged gate is enabled; refusing asset edit"
+            exit 1
+          fi
+          set -o pipefail
+          python3 tools/android/replace_hitblur_shader.py "$PROJECT_PATH/Assets" --apply | tee /tmp/diag/hitblur-shader.log
+          sed 's/^/::notice title=HitBlur shader experiment::/' /tmp/diag/hitblur-shader.log
+
+      - name: Optional disable cosmetic casing prefab
+        if: env.DRY_RUN != 'true' && env.CASING_PREFAB_PASS == 'true'
+        run: |
+          if [ "$FINGERPRINT_REQUIRE_UNCHANGED" = "true" ]; then
+            echo "::error title=Casing prefab::Baseline unchanged gate is enabled; refusing asset edit"
+            exit 1
+          fi
+          # Preserve only the small target and its meta as diagnostic evidence, before editing.
+          python3 -c 'import pathlib, shutil, sys; p=list(pathlib.Path(sys.argv[1]).rglob("BC_Casing.prefab")); [(shutil.copy2(x, "/tmp/diag/casing-export.prefab"), shutil.copy2(str(x)+".meta", "/tmp/diag/casing-export.prefab.meta")) for x in p if len(p)==1 and pathlib.Path(str(x)+".meta").is_file()]' "$PROJECT_PATH/Assets"
+          set +e
+          set -o pipefail
+          python3 tools/android/disable_casing_prefab.py "$PROJECT_PATH/Assets" --apply 2>&1 | tee /tmp/diag/casing-prefab.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Casing prefab failure::$(tail -n 3 /tmp/diag/casing-prefab.log | tr '\n' ' ')"
+            exit "$rc"
+          fi
+          sed 's/^/::notice title=Casing prefab experiment::/' /tmp/diag/casing-prefab.log
+
+      - name: Cap imported texture size (metadata only, no pixel data)
+        if: env.DRY_RUN != 'true' && env.TEXTURE_META_PASS != 'false'
+        run: |
+          set +e
+          # Run 44's audit: 3778 images, 5051 MB of source, nearly all capped at 2048, all
+          # already set to compressed. Memory is count times area, so the cap is the lever.
+          # This edits .meta files only - no image is resampled, so nothing that samples a
+          # texture can receive corrupted data, which is what broke deployment before.
+          python3 tools/android/texture_meta_cap.py "$PROJECT_PATH/Assets" --target 1024 --compression 1 --top 6 \
+            2>&1 | tee /tmp/diag/texture_meta_cap.log | tail -n 3
+          grep -m1 '^tex_meta_cap:' /tmp/diag/texture_meta_cap.log | cut -c1-320 \
+            | sed 's/^/::notice title=Texture meta cap::/' || true
+          set -e
+
+      - name: Material and audio import passes (metadata only)
+        if: env.DRY_RUN != 'true'
+        env:
+          # Each pass can be switched off on its own, so a deploy regression names its cause
+          # instead of costing an hour of bisecting.
+          # Off after run 49 brought back "Preparing routes...". Runtime C# never caused this;
+          # every asset pass did, so they are all off until each is tested on its own.
+          MATERIAL_FILL: "false"
+          INSTANCING_PASS: "false"
+          MESH_PASS: "false"
+          AUDIO_PASS: "false"
+        run: |
+          set +e
+          # White shapes on the device (scope lens, window, foliage cards) are materials whose
+          # texture GUID resolves to nothing. Fill those GUIDs with transparent placeholders so
+          # the reference resolves and the glare disappears - only GUIDs that are already missing
+          # are touched.
+          fill=""
+          [ "$MATERIAL_FILL" = "true" ] && fill="--fill"
+          python3 tools/android/material_audit.py "$PROJECT_PATH/Assets" $fill --top 8 \
+            2>&1 | tee /tmp/diag/material_audit.log | tail -n 10
+          grep -m1 '^material_audit:' /tmp/diag/material_audit.log | cut -c1-320 \
+            | sed 's/^/::notice title=Material audit::/' || true
+
+          # Instancing: the project ships VisualDesignCafe's instancing library, so the art was
+          # authored for it; AssetRipper rebuilds the flag off.
+          if [ "$INSTANCING_PASS" = "true" ]; then
+            python3 tools/android/material_instancing.py "$PROJECT_PATH/Assets" 2>&1 \
+              | tee /tmp/diag/material_instancing.log | tail -n 2
+          fi
+          grep -m1 '^material_instancing:' /tmp/diag/material_instancing.log | cut -c1-300 \
+            | sed 's/^/::notice title=Instancing::/' || true
+
+          # Meshes: a readable mesh keeps a second full copy in RAM; compression shrinks the first.
+          if [ "$MESH_PASS" = "true" ]; then
+            python3 tools/android/mesh_meta_pass.py "$PROJECT_PATH/Assets" 2>&1 \
+              | tee /tmp/diag/mesh_meta_pass.log | tail -n 2
+          fi
+          grep -m1 '^mesh_meta_pass:' /tmp/diag/mesh_meta_pass.log | cut -c1-300 \
+            | sed 's/^/::notice title=Mesh pass::/' || true
+
+          # Audio: stream long clips, Vorbis for the rest.
+          if [ "$AUDIO_PASS" = "true" ]; then
+            python3 tools/android/audio_meta_pass.py "$PROJECT_PATH/Assets" 2>&1 \
+              | tee /tmp/diag/audio_meta_pass.log | tail -n 2
+          fi
+          grep -m1 '^audio_meta_pass:' /tmp/diag/audio_meta_pass.log | cut -c1-300 \
+            | sed 's/^/::notice title=Audio pass::/' || true
+          set -e
+
+      - name: Scene dependency audit and navigation fill
+        if: env.DRY_RUN != 'true'
+        env:
+          NAVMESH_FILL: "false"
+        run: |
+          set +e
+          # One map loads, three hang before the deploy screen. The project has nine
+          # NavMeshData objects for five scenes that mention navigation, so the guess is that
+          # a scene whose navmesh reference resolves to nothing never finishes building routes.
+          # This prints, per scene, exactly how many references resolve to nothing and of what
+          # kind - so the next decision is made on evidence instead of a guess.
+          python3 tools/android/scene_refs_audit.py "$PROJECT_PATH/Assets" --top 8 \
+            2>&1 | tee /tmp/diag/scene_refs.log | tail -n 10
+          grep -m1 '^scene_refs:' /tmp/diag/scene_refs.log | cut -c1-320 \
+            | sed 's/^/::notice title=Scene refs::/' || true
+          for line in $(grep -o '^scene_refs: [A-Za-z0-9_.-]*' /tmp/diag/scene_refs.log | head -6 | cut -d' ' -f2); do
+            grep -m1 "^scene_refs: $line " /tmp/diag/scene_refs.log | cut -c1-300 \
+              | sed 's/^/::notice title=Scene::/' || true
+          done
+
+          # Fill the missing navigation GUIDs with a copy of the one that survived, so those
+          # scenes have something to build routes from. The graph will not match their geometry;
+          # the point is to get past the loading screen. NAVMESH_FILL=false reverts it.
+          if [ "$NAVMESH_FILL" = "true" ]; then
+            python3 tools/android/navmesh_fill.py "$PROJECT_PATH/Assets" 2>&1 \
+              | tee /tmp/diag/navmesh_fill.log | tail -n 3
+            grep -m1 '^navmesh_fill:' /tmp/diag/navmesh_fill.log | cut -c1-320 \
+              | sed 's/^/::notice title=Navmesh fill::/' || true
+          fi
+          set -e
+
+      - name: Shrink the PNG payload (M4, 96 % of the APK lives in assets/)
+        if: env.DRY_RUN != 'true' && env.PNG_PASS != 'false'
+        run: |
+          set +e
+          python3 -m pip install --quiet --break-system-packages pillow 2>&1 | tail -2
+          python3 tools/android/png_shrink.py "$PROJECT_PATH/Assets" \
+            --max 2048 --budget 1200 2>&1 | tee /tmp/diag/png_shrink.log | tail -n 20
+          rc=$?
+          set -e
+          if [ $rc -ne 0 ]; then
+            echo "::warning title=png_shrink::exited rc=$rc (continuing with the original PNGs)"
+          else
+            echo "::notice title=PNG payload::$(grep -m1 '^png_shrink: scanned=' /tmp/diag/png_shrink.log | cut -c1-400)"
+          fi
+
+      - name: Fingerprint assets after passes
+        if: env.DRY_RUN != 'true'
+        run: |
+          set -o pipefail
+          required=()
+          if [ "$FINGERPRINT_REQUIRE_UNCHANGED" = "true" ]; then required=(--require-unchanged); fi
+          set +e
+          python3 tools/android/payload_fingerprint.py "$PROJECT_PATH/Assets" --stage after --output /tmp/diag/payload-after.json --compare /tmp/diag/payload-before.json "${required[@]}" | tee /tmp/diag/payload-after.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          sed 's/^/::notice title=Payload fingerprint::/' /tmp/diag/payload-after.log
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Payload fingerprint::Hash failed or the baseline asset tree changed"
+            exit "$rc"
+          fi
+
+      - name: Build Android APK on host
+        if: env.DRY_RUN != 'true'
+        shell: bash
+        run: |
+          set -o pipefail
+          # Unity's Mono aborts when a descriptor number reaches sysconf(_SC_OPEN_MAX):
+          #   pal_utilities.h:160: Assertion `fd < sysconf(_SC_OPEN_MAX) && "Requested file
+          #   descriptor exceeds maximum number of files allowed to be open at a time."'
+          # (run 46896680218, fatal signal 6 during "Compiling Scripts"). Bee + the ILPP
+          # server open a lot of descriptors for a project with 20k assets, so push the
+          # limit to the hard maximum instead of a fixed 65535.
+          sudo sysctl -w fs.file-max=2097152 >/dev/null 2>&1 || true
+          HARD_NOFILE=$(ulimit -Hn)
+          if [ "$HARD_NOFILE" = "unlimited" ]; then
+            ulimit -n 1048576 || true
+          else
+            ulimit -n "$HARD_NOFILE" || true
+          fi
+          echo "open-file limit: soft=$(ulimit -Sn) hard=$(ulimit -Hn) fs.file-max=$(cat /proc/sys/fs/file-max)"
+          free -h
+          # The editor keeps dying with SIGSEGV inside BuildPipeline while the shader
+          # compiler works on Unity's built-in TextCore shaders (runs 46694440896,
+          # 46707897459, 46721558176 - memory was fine: 1 GB used, 15 GB swap idle).
+          # Shader compilation wants a graphics device, so run under Xvfb instead of
+          # -nographics, which is what game-ci's Linux images do.
+          sudo apt-get update -qq || true
+          sudo apt-get install -y -qq xvfb libgl1 libglu1-mesa libxi6 >/dev/null 2>&1 || true
+          echo "xvfb-run: $(command -v xvfb-run || echo MISSING)"
+
+          # Where the 9 GB actually is. Needed to size the compression pass honestly, and
+          # surfaced as an annotation because job logs are not reachable from the workspace.
+          echo "--- project composition (bytes per extension, top 10) ---"
+          find "$PROJECT_PATH/Assets" -type f -printf '%s %f\n' 2>/dev/null \
+            | awk '{n=split($2,a,"."); e=(n>1?a[n]:"none"); s[e]+=$1} END {for (e in s) printf "%12d %s\n", s[e], e}' \
+            | sort -rn | head -10 || true
+          echo "--- largest 10 files ---"
+          find "$PROJECT_PATH/Assets" -type f -printf '%s %p\n' 2>/dev/null | sort -rn | head -10 || true
+          COMPOSITION=$(find "$PROJECT_PATH/Assets" -type f -printf '%s %f\n' 2>/dev/null \
+            | awk '{n=split($2,a,"."); e=(n>1?a[n]:"none"); s[e]+=$1} END {for (e in s) printf "%dM %s | ", s[e]/1048576, e}' | sort -rn | head -6 | tr -d '\n')
+          echo "::notice title=Project composition::${COMPOSITION:0:900}"
+
+          UNITY_ARGS=(-batchmode -quit
+            -projectPath "$GITHUB_WORKSPACE/$PROJECT_PATH"
+            -buildTarget Android
+            -job-worker-count 2
+            -accept-apiupdate
+            -executeMethod AndroidBuild.Build
+            -logFile -)
+
+          # Preserve the editor and tee statuses explicitly. GitHub's bash runs with -e;
+          # without disabling it here a failed pipe skips the diagnostic block below.
+          set +e
+          if command -v xvfb-run >/dev/null; then
+            echo "running under Xvfb (no -nographics)"
+            xvfb-run -a -s "-screen 0 1280x1024x24" "$UNITY_EDITOR_PATH" "${UNITY_ARGS[@]}" 2>&1 | tee /tmp/unity-build.log
+            pipeline_status=("${PIPESTATUS[@]}")
+          else
+            echo "xvfb unavailable - falling back to -nographics"
+            "$UNITY_EDITOR_PATH" -nographics "${UNITY_ARGS[@]}" 2>&1 | tee /tmp/unity-build.log
+            pipeline_status=("${PIPESTATUS[@]}")
+          fi
+          set -e
+          if [ "${pipeline_status[0]}" -ne 0 ] || [ "${pipeline_status[1]}" -ne 0 ]; then
+            echo "::error title=Unity process exit::editor=${pipeline_status[0]} log_tee=${pipeline_status[1]}"
+            CRASH=$(grep -aiE 'segmentation fault|core dumped|tundra build failed|fatal signal' /tmp/unity-build.log | head -n 3 | tr '\n' ' ' | cut -c1-800 || true)
+            if [ -n "$CRASH" ]; then echo "::error title=Unity crash evidence::$CRASH"; fi
+            exit 1
+          fi
+          if ! grep -q "BUILD RESULT: Succeeded" /tmp/unity-build.log; then
+            echo "::error title=Unity build failed::$(grep -iE 'error CS|Multiple assemblies|no matching file|Exception|Fatal|error:|is not allowed' /tmp/unity-build.log | head -n 5 | tr '\n' ' ' | cut -c1-900)"
+            tail -n 120 /tmp/unity-build.log >&2
+            exit 1
+          fi
+          echo "::notice title=APK built::$(grep -m1 'BUILD RESULT' /tmp/unity-build.log)"
+          echo "--- texture/audio pass ---"
+          grep -aE "TEXTURES:|AUDIO:" /tmp/unity-build.log | tail -n 8 || true
+          TEXTURE_SUMMARY=$( (grep -a -m1 "TEXTURES: scanned" /tmp/unity-build.log || true) | cut -c1-500)
+          echo "::notice title=Texture pass::${TEXTURE_SUMMARY:-no TEXTURES summary line in the log}"
+
+      - name: Verify APK and report its ABIs
+        if: success() && env.DRY_RUN != 'true'
+        run: |
+          APK=$(find "$PROJECT_PATH/build" -name '*.apk' -type f | head -n 1)
+          [ -n "$APK" ] || { echo "ERROR: no APK produced" >&2; exit 1; }
+          ls -lh "$APK"
+          echo "APK_PATH=$APK" >> "$GITHUB_ENV"
+
+          # Where the shipped bytes are. `unzip -l` on the finished APK is the only honest
+          # answer; the Unity "totalSize" figure counts uncompressed intermediates.
+          echo "--- APK composition (MB per top-level entry) ---"
+          unzip -l "$APK" 2>/dev/null | awk 'NR>3 && $4 != "" {split($4,a,"/"); s[a[1]]+=$1} END {for (k in s) printf "%8.1f MB %s\n", s[k]/1048576, k}' | sort -rn | head -8 || true
+          echo "--- APK largest entries ---"
+          unzip -l "$APK" 2>/dev/null | sort -k1,1 -rn | head -10 || true
+          APK_COMPOSITION=$(unzip -l "$APK" 2>/dev/null | awk 'NR>3 && $4 != "" {split($4,a,"/"); s[a[1]]+=$1} END {for (k in s) printf "%dM %s | ", s[k]/1048576, k}' | sort -rn | head -6 | tr -d '\n')
+          echo "::notice title=APK composition::${APK_COMPOSITION:0:900}"
+
+          # The project-side passes (importer settings, PNG rewrite) both proved they are not
+          # aimed at the payload: 419 MB came off disk and the APK did not move. This says
+          # where the bytes actually are, by folder under assets/ and by file.
+          unzip -l "$APK" > /tmp/diag/apk_zip.txt 2>/dev/null || true
+          python3 tools/android/apk_breakdown.py /tmp/diag/apk_zip.txt --top 8 2>&1 | tee -a /tmp/diag/apk_breakdown.log || true
+          APK_FOLDERS=$( (grep '^apk_breakdown: group' /tmp/diag/apk_breakdown.log 2>/dev/null || true) | head -6 | sed 's/apk_breakdown: group *//' | tr '\n' '|')
+          echo "::notice title=APK payload folders::${APK_FOLDERS:0:800}"
+          APK_FILES=$( (grep '^apk_breakdown: file' /tmp/diag/apk_breakdown.log 2>/dev/null || true) | head -6 | sed 's/apk_breakdown: file *//' | tr '\n' '|')
+          echo "::notice title=APK payload files::${APK_FILES:0:800}"
+          ABIS=$(unzip -l "$APK" | awk -F'lib/' '/lib\//{print $2}' | cut -d/ -f1 | sort -u | tr '\n' ' ')
+          echo "Native ABIs in APK: ${ABIS:-none}"
+          {
+            echo "## M1 build result - BUILD TEST ONLY"
+            echo ""
+            echo "An APK exists. This does **not** mean the game is playable:"
+            echo "stock keyboard/mouse controls only, touch controls are M3."
+            echo ""
+            echo "| field | value |"
+            echo "|---|---|"
+            echo "| APK | \`$(basename "$APK")\` |"
+            echo "| Size | $(du -h "$APK" | cut -f1) |"
+            echo "| Requested arch | \`$ANDROID_ARCH\` |"
+            echo "| Native ABIs in APK | \`${ABIS:-none}\` |"
+            echo "| Artifact retention | 7 days (public repo: downloadable by anyone) |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save Unity project caches
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          # Saved even when the build fails, so a retry inherits the shader cache that the
+          # failed attempt already populated.
+          path: |
+            ${{ env.PROJECT_PATH }}/Library/ShaderCache
+          key: unity-project-${{ runner.os }}-${{ env.UNITY_VERSION }}-${{ env.ANDROID_ARCH }}-v2-${{ github.run_id }}
+
+      - name: Copy APK to Google Drive
+        if: success() && env.DRY_RUN != 'true'
+        continue-on-error: true
+        run: |
+          if [ -z "$APK_PATH" ] || [ ! -f "$APK_PATH" ]; then
+            echo "::warning title=Drive APK upload::APK not found; Drive upload skipped"
+            exit 1
+          fi
+          if rclone copy "$APK_PATH" "gdrive:chickenwar-apk/run-${{ github.run_number }}" --retries 3; then
+            echo "::notice title=Drive APK upload::Copied APK to gdrive:chickenwar-apk/run-${{ github.run_number }}"
+          else
+            echo "::warning title=Drive APK upload::Copy failed; GitHub artifact upload will still be attempted"
+            exit 1
+          fi
+
+      - name: Upload APK artifact
+        if: success() && env.DRY_RUN != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: chickenwar-apk-run${{ github.run_number }}
+          path: ${{ env.APK_PATH }}
+          retention-days: 7
+          if-no-files-found: error
+
+      # GitHub's log/artifact blobs are unreachable from the engineering sandbox,
+      # so failed runs push a small tail of their logs to the private Drive
+      # folder instead. Never contains assets or sources, capped at ~1.5 MB each.
+      - name: Publish failure diagnostics (annotations + private Drive)
+        if: failure()
+        run: |
+          set +e
+          mkdir -p /tmp/diag
+          for f in /tmp/unity-build.log /tmp/assetripper.log /tmp/diag/step-rclone.log; do
+            if [ -f "$f" ]; then tail -c 1500000 "$f" > "/tmp/diag/$(basename "$f")"; fi
+          done
+          find "$PROJECT_PATH/Logs" -name '*.log' -size -20M -exec cp {} /tmp/diag/ \; 2>/dev/null
+          {
+            echo "== assemblies named Assembly?CSharp (size, mtime, path) =="
+            find "$PROJECT_PATH" -name 'Assembly?CSharp*.dll' -printf '%s %TY-%Tm-%TdT%TH:%TM %p\n' 2>/dev/null | head -20
+            echo "== md5 of every copy =="
+            find "$PROJECT_PATH" -name 'Assembly?CSharp*.dll' -exec md5sum {} \; 2>/dev/null | head -20
+            echo "== does any copy still contain the obfuscated token? (count path) =="
+            find "$PROJECT_PATH" -name 'Assembly?CSharp*.dll' -exec grep -c --binary-files=text '#ua-mV' {} \; 2>/dev/null | head -20
+            echo "== token anywhere under Assets / Library / obj =="
+            for root in "$PROJECT_PATH/Assets" "$PROJECT_PATH/Library" "$PROJECT_PATH/obj"; do
+              [ -d "$root" ] || continue
+              grep -rc --include='*.dll' --binary-files=text '#ua-mV' "$root" 2>/dev/null | grep -v ':0$' | head -20
+            done
+          } > /tmp/diag/probe-after-build.log 2>&1
+          cat /tmp/diag/probe-after-build.log
+          df -h / > /tmp/diag/disk.txt
+          free -h > /tmp/diag/memory.txt 2>&1 || true
+          df -h / >> /tmp/diag/memory.txt 2>&1 || true
+          if [ -f /tmp/unity-build.log ]; then
+            tail -n 800 /tmp/unity-build.log > /tmp/diag/unity-tail.txt 2>/dev/null || true
+            tail -n 80 /tmp/unity-build.log > /tmp/diag/unity-tail80.txt 2>/dev/null || true
+            grep -aoE '(Building|Gradle|il2cpp|IL2CPP|Shader|Compressing|Exporting|Building scenes|Mono|Audio)[^\r]{0,120}' \
+              /tmp/unity-build.log | tail -n 40 > /tmp/diag/unity-stage.txt 2>/dev/null || true
+            grep -aiE 'error CS[0-9]+|Multiple assemblies|Reference to|is not allowed|Could not load|BUILD (FAILED|EXCEPTION)|Exception:|Fatal|Unloading broken assembly|segmentation fault|core dumped|tundra build failed' \
+              /tmp/unity-build.log | sort -u | head -n 200 > /tmp/diag/unity-errors.txt 2>/dev/null || true
+            wc -l /tmp/diag/unity-errors.txt || true
+          fi
+          ls -la /tmp/diag || true
+
+          # Annotations are readable through the checks API even when GitHub's
+          # log blobs are unreachable.
+          if [ -s /tmp/diag/unity-tail80.txt ]; then
+            echo "::error title=Unity log tail (last 3 lines)::$(tail -n 3 /tmp/diag/unity-tail80.txt | tr '\n' ' ' | cut -c1-900)"
+          fi
+          if [ -s /tmp/diag/unity-stage.txt ]; then
+            echo "::notice title=Build stage (last 5)::$(tail -n 5 /tmp/diag/unity-stage.txt | tr '\n' ' ' | cut -c1-900)"
+          fi
+          if [ -s /tmp/diag/unity-errors.txt ]; then
+            echo "::error title=Unity errors (first 5)::$(head -n 5 /tmp/diag/unity-errors.txt | tr '\n' ' ' | cut -c1-900)"
+          fi
+          for f in /tmp/diag/*.log; do
+            [ -f "$f" ] || continue
+            msg=$(tail -n 6 "$f" | tr '\n' ' ' | tr -d '\r' | cut -c1-900)
+            echo "::error title=$(basename "$f")::${msg}"
+          done
+
+          command -v rclone >/dev/null && \
+            rclone copy /tmp/diag "gdrive:chickenwar-logs/run-${{ github.run_number }}" --max-size 20M --transfers 4 \
+            || echo "::warning::rclone unavailable - diagnostics only in the artifact"
+
+      - name: Upload diagnostics (logs only, never assets)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase3-logs-${{ github.run_number }}
+          path: |
+            /tmp/assetripper.log
+            /tmp/unity-build.log
+            /tmp/diag/render-evidence.log
+            /tmp/diag/casing-export.prefab
+            /tmp/diag/casing-export.prefab.meta
+            /tmp/diag/casing-prefab.log
+            ${{ env.PROJECT_PATH }}/Logs/**
+          retention-days: 7
+          if-no-files-found: ignore
