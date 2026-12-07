@@ -118,7 +118,6 @@ public class ChickenwarTouchControls : MonoBehaviour
     private readonly Dictionary<int, Vector2> _lastPosition = new Dictionary<int, Vector2>();
     private readonly HashSet<int> _alive = new HashSet<int>();
     private readonly HashSet<Key> _pushedKeys = new HashSet<Key>();
-    private Key[] _keyBuffer = new Key[8];
     private bool _pushedFire;
     private bool _pushedAim;
     private Vector2 _pushedPosition = new Vector2(-1f, -1f);
@@ -2286,8 +2285,8 @@ public class ChickenwarTouchControls : MonoBehaviour
 
     private void PushKeyboard()
     {
-        // The previous version allocated a Key[] every frame - at 120 fps that is pure garbage
-        // for no reason. One reusable buffer, and an event only when the held set changed.
+        // Send an event only when the held set changes. Build the state in place
+        // instead of allocating a temporary Key array on each transition.
         bool changed = _held.Count != _pushedKeys.Count;
         if (!changed)
         {
@@ -2306,22 +2305,15 @@ public class ChickenwarTouchControls : MonoBehaviour
             return;
         }
 
-        if (_keyBuffer.Length < _held.Count)
-        {
-            _keyBuffer = new Key[Mathf.NextPowerOfTwo(_held.Count + 4)];
-        }
-
+        KeyboardState state = new KeyboardState();
         _pushedKeys.Clear();
-        int index = 0;
         foreach (Key key in _held)
         {
-            _keyBuffer[index++] = key;
+            state.Set(key, true);
             _pushedKeys.Add(key);
         }
 
-        Key[] pressed = new Key[index];
-        System.Array.Copy(_keyBuffer, pressed, index);
-        InputSystem.QueueStateEvent(_keyboard, new KeyboardState(pressed));
+        InputSystem.QueueStateEvent(_keyboard, state);
     }
 
     // ------------------------------------------------------------------------- presets
