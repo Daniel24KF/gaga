@@ -1,22 +1,14 @@
-# gaga — CHICKENWAR Android Port
+# gaga — CHICKENWAR Android port
 
-Automated CI/CD pipeline for the CHICKENWAR Android port using free GitHub-hosted standard runners (`ubuntu-latest`).
+This branch contains the existing CHICKENWAR reconstruction and Android APK build
+pipeline, together with the optimizer and the current optimization report.
 
-## GitHub Actions Workflows
+The `.github/workflows/phase3-apk.yml` workflow reconstructs the project from the
+Windows game archive stored in Drive and builds an Android APK with Unity. It needs
+the existing Drive and Unity credentials configured as GitHub Actions secrets.
+The project itself is generated during the build; the decompiled source is not the
+source compiled into the APK. The companion CI workflow checks the repository tools.
 
-1. **CI Validation & Project Inspection** (`.github/workflows/ci-validation.yml`)
-   - Triggers on push (ignoring `PROGRESS.md`), pull requests, manual dispatch, and weekly schedule.
-   - Validates Bash scripts (`bash -n`, `shellcheck`), Python scripts (`py_compile`), project structure (`scripts/inspect_project.py`), dependencies (`scripts/check_dependencies.sh`), and Android build configuration (`scripts/validate_android_config.py`).
-   - Uploads validation logs as workflow artifacts.
-
-2. **Unity Android APK Build** (`.github/workflows/unity-android-build.yml`)
-   - Triggers on push to `Assets/**`, `Packages/**`, `ProjectSettings/**`, or via manual `workflow_dispatch`.
-   - Checks that `ProjectSettings/ProjectVersion.txt` and Unity license secrets (`UNITY_LICENSE` or `UNITY_EMAIL` / `UNITY_PASSWORD`) are present before attempting a build.
-   - Caches Unity `Library/` to speed up builds, compiles a debug APK, verifies the `.apk` file exists, and uploads both the APK and build logs as artifacts.
-
-## Retrieving Built APKs
-
-1. Open the **Actions** tab in the GitHub repository.
-2. Select a completed **Unity Android APK Build** workflow run.
-3. Scroll to **Artifacts** at the bottom of the run summary.
-4. Download `chickenwar-android-<build_type>-<date>-run<number>`.
+See [OPTIMIZATION_REPORT.md](OPTIMIZATION_REPORT.md) for scan coverage, known
+limitations, and build and device-test status. GitHub Actions artifacts in this public
+repository are publicly downloadable while retained.

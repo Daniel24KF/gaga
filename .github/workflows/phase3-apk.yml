@@ -1146,6 +1146,28 @@ jobs:
             echo "| Artifact retention | 7 days (public repo: downloadable by anyone) |"
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Inspect APK native alignment and merged manifest
+        if: success() && env.DRY_RUN != 'true'
+        run: |
+          # Report separately from build success: do not lose the large APK if a
+          # compatibility check fails. Device behavior still needs validation.
+          mkdir -p /tmp/diag
+          set +e
+          python3 tools/android/check_apk_alignment.py "$APK_PATH" > /tmp/diag/apk-alignment.log 2>&1
+          alignment_status=$?
+          cat /tmp/diag/apk-alignment.log
+          echo "::notice title=16 KB alignment::diagnostic exit code $alignment_status (0 means all checked libraries passed)"
+          AAPT=$(find "${ANDROID_SDK_ROOT:-/nonexistent}" "${ANDROID_HOME:-/nonexistent}" "$HOME" -type f -name aapt 2>/dev/null | head -n 1)
+          if [ -n "$AAPT" ]; then
+            "$AAPT" dump xmltree "$APK_PATH" AndroidManifest.xml > /tmp/diag/apk-manifest.log 2>&1
+            manifest_status=$?
+            echo "Merged manifest dump exit code: $manifest_status"
+            grep -E 'android:(exported|extractNativeLibs|debuggable|targetSdkVersion|minSdkVersion)' /tmp/diag/apk-manifest.log | head -80 || true
+          else
+            echo "aapt not found; merged manifest flags not verified" | tee /tmp/diag/apk-manifest.log
+          fi
+          set -e
+
       - name: Save Unity project caches
         if: always()
         continue-on-error: true
