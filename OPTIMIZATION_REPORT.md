@@ -47,13 +47,16 @@ and FPS impact still require build and device validation.
 ## Verification and CI
 
 - Skill verifier self-test: **PASS**, using a virtual environment with PyYAML.
-- Existing Android Python unit tests: **20 passed**. They do not exercise the touch code.
+- Existing Android Python unit tests plus alignment parser tests: **23 passed**. They do not exercise the touch code.
 - Partial-project verifier: **FAIL**. It flags two log calls inside the throttled
   update path, cannot infer the workflow's build-time Android settings from the sampled
   project settings, and requires a reduction in heuristic finding count (63 → 63).
-- No new APK build was triggered because the requested pre-build verification has
-  not passed. No 16 KB native or ZIP alignment, final manifest, runtime behavior,
-  improvement in FPS, or new APK artifact has been verified.
+- The partial-project verification has **not passed**. A build was nevertheless
+  started to test Unity compilation and collect APK diagnostics; it does not turn the
+  failed verification into a pass. Build run: https://github.com/Daniel24KF/gaga/actions/runs/47844863307
+- The build contains a diagnostic for native ELF and stored ZIP 16 KiB alignment
+  and attempts to dump merged manifest flags. Results, runtime behavior, FPS improvement,
+  and a new APK artifact have not yet been verified.
 - Existing earlier successful build (not this change):
   https://github.com/Daniel24KF/gaga/actions/runs/47675176426
 
