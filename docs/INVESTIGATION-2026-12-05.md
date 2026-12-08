@@ -157,3 +157,28 @@ Casing runs 64–67 failed at the preflight guard before Unity build: the export
 ## Casing spawn suppression after run 68
 
 Owner reports casings remain visible. The decompiled BCWeapon ejection function checks `casingPrefab` for null and returns; otherwise it invokes its spawn helper, gets the Rigidbody, applies velocity and sets `LastCasing`. The helper explicitly calls `GameObject.SetActive(true)`, explaining why setting the prefab root inactive is not sufficient for that code path (other casing sources are possible). The same field is also used by a held-reload-shell path, so reload visuals and behavior need testing. On Android in battle, the new experimental runtime pass scans active `BodycamPrototype.BCWeapon` components once per second and clears only their `casingPrefab` field, restoring saved values on scene/menu exit or overlay destruction. It does not directly alter projectiles, hit logic, muzzle effects, or audio. Weapons created and fired between scans may still eject, and code may restore the field. Active-only scanning may miss other casing systems, and polling/reflection itself has a cost. Runtime compilation, spawn suppression, weapon operation, and FPS are unverified on device. Disable the prior ineffective `CASING_PREFAB_PASS`; preserve run 68 and run 63 as fallbacks. If this causes a regression, revert the runtime casing suppression.
+
+## Build 70 device report — dirt, gunfire and reload
+
+Owner reports controls work, severe lag shooting ground with about 15 visible dirt
+particles, lag when gunfire is heard, and lag while reloading. The phrasing also says
+it "wasn't lag when gunfires went out", so whether the slowdown persists after
+shooting stops is unclear. This is an observation, not profiling evidence.
+
+The recovered `Resources/impacts/DirtImpact.prefab` contains two nested rock
+particle systems with mesh renderers and enabled world-collision modules, and two
+dust systems with collision disabled. The visual observation does not establish
+that these are individual Rigidbody objects or prove this prefab causes the lag.
+BCImpactEffects has a Dirt material path and loads impact prefabs, but the obfuscated
+resource path prevents conclusive linkage to the observed phone effect from the
+static inspection alone. Reload-audio decompilation contains Resources.LoadAll and
+LoadAudioData, but their timing and cost remain unverified.
+
+A narrowly scoped experiment turns off the two enabled collision modules in that
+one prefab; the particles still render but no longer collide or bounce against the
+world. It does not change shot damage, weapon, sound or reload code. The script
+checks a normalized content hash and two expected modules before changing anything,
+so a different AssetRipper export fails closed. Tests cover dry-run, exact-byte
+changes and refusal of unexpected input. Actual link to the effect, visual behavior,
+FPS change and Unity build remain unverified. The build-69 fallback is unchanged.
+Treat gunfire and reload as separate investigations; do not disable audio or reload.

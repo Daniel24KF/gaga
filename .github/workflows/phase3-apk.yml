@@ -63,6 +63,8 @@ env:
   EFFECT_SHADER_PASS: "true"
   HITBLUR_SHADER_PASS: "true"
   CASING_PREFAB_PASS: "false"
+  # Isolated experiment: cosmetic dirt rock particles no longer collide with world.
+  DIRT_COLLISION_PASS: "true"
   # The targeted shader experiments deliberately change the payload; retain fingerprints.
   FINGERPRINT_REQUIRE_UNCHANGED: "false"
   PIPELINE_REV: "battle-casing-spawn-suppression-v1"
@@ -877,6 +879,17 @@ jobs:
           set -o pipefail
           python3 tools/android/replace_hitblur_shader.py "$PROJECT_PATH/Assets" --apply | tee /tmp/diag/hitblur-shader.log
           sed 's/^/::notice title=HitBlur shader experiment::/' /tmp/diag/hitblur-shader.log
+
+      - name: Disable world collision on dirt impact particles (experiment)
+        if: env.DRY_RUN != 'true' && env.DIRT_COLLISION_PASS == 'true'
+        run: |
+          if [ "$FINGERPRINT_REQUIRE_UNCHANGED" = "true" ]; then
+            echo "::error title=Dirt particles::Unchanged payload gate enabled; refusing asset edit"
+            exit 1
+          fi
+          set -o pipefail
+          python3 tools/android/reduce_dirt_collision.py "$PROJECT_PATH/Assets" --apply 2>&1 | tee /tmp/diag/dirt-collision.log
+          sed 's/^/::notice title=Dirt collision experiment::/' /tmp/diag/dirt-collision.log
 
       - name: Optional disable cosmetic casing prefab
         if: env.DRY_RUN != 'true' && env.CASING_PREFAB_PASS == 'true'
